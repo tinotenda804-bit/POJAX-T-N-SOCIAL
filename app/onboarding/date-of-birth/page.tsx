@@ -48,6 +48,14 @@ export default function DateOfBirthPage() {
     [daysInMonth]
   );
 
+  // Keep the selected day when changing month or year.
+  // Only clear it if that day does not exist in the selected month.
+  useEffect(() => {
+    if (day && Number(day) > daysInMonth) {
+      setDay("");
+    }
+  }, [day, daysInMonth]);
+
   function handleContinue(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setMessage("");
@@ -66,6 +74,9 @@ export default function DateOfBirthPage() {
 
     if (
       Number.isNaN(selectedDate.getTime()) ||
+      selectedDate.getFullYear() !== Number(year) ||
+      selectedDate.getMonth() + 1 !== Number(month) ||
+      selectedDate.getDate() !== Number(day) ||
       selectedDate > today
     ) {
       setMessage("Please select a valid date that is not in the future.");
@@ -139,7 +150,7 @@ export default function DateOfBirthPage() {
                 >
                   <option value="">DD</option>
                   {days.map((number) => (
-                    <option key={number} value={number}>
+                    <option key={number} value={String(number)}>
                       {String(number).padStart(2, "0")}
                     </option>
                   ))}
@@ -152,10 +163,7 @@ export default function DateOfBirthPage() {
                 </label>
                 <select
                   value={month}
-                  onChange={(e) => {
-                    setMonth(e.target.value);
-                    setDay("");
-                  }}
+                  onChange={(e) => setMonth(e.target.value)}
                   required
                   className={selectClass}
                 >
@@ -174,10 +182,7 @@ export default function DateOfBirthPage() {
                 </label>
                 <select
                   value={year}
-                  onChange={(e) => {
-                    setYear(e.target.value);
-                    setDay("");
-                  }}
+                  onChange={(e) => setYear(e.target.value)}
                   required
                   className={selectClass}
                 >

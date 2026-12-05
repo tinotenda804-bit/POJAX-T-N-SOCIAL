@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useState, type FormEvent } from "react";
@@ -62,7 +61,7 @@ export default function SignupPage() {
         </h2>
 
         <p className="mt-2 text-center text-sm text-slate-400">
-          Let's get to know you. Start with your personal details.
+          Let&apos;s get to know you. Start with your personal details.
         </p>
 
         <div className="mt-6 flex justify-center gap-2">
