@@ -4,6 +4,29 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 
+type ReactionKind = "like" | "love" | "laugh" | "care" | "sad" | "angry";
+
+const REACTION_OPTIONS: {
+  type: ReactionKind;
+  emoji: string;
+  label: string;
+  activeColor: string;
+}[] = [
+  { type: "like", emoji: "👍", label: "Like", activeColor: "text-cyan-400" },
+  { type: "love", emoji: "❤️", label: "Love", activeColor: "text-rose-400" },
+  { type: "laugh", emoji: "😂", label: "Laugh", activeColor: "text-amber-300" },
+  { type: "care", emoji: "🤗", label: "Care", activeColor: "text-amber-400" },
+  { type: "sad", emoji: "😢", label: "Sad", activeColor: "text-sky-300" },
+  { type: "angry", emoji: "😡", label: "Angry", activeColor: "text-orange-500" },
+];
+
+function normalizeReaction(raw: unknown): ReactionKind | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  const match = REACTION_OPTIONS.find((r) => r.type === lower);
+  return match ? match.type : null;
+}
+
 type RawPostRow = {
   id: string;
   user_id: string;
@@ -31,8 +54,8 @@ type EnrichedPost = RawPostRow & {
   videoCategory: string | null;
   isReel: boolean;
   resolvedMediaUrl: string | null;
-  likeCount: number;
-  likedByMe: boolean;
+  reactionCount: number;
+  myReaction: ReactionKind | null;
   savedByMe: boolean;
   viewCount: number;
   comments: PostCommentItem[];
@@ -42,6 +65,7 @@ type FeedTimelineProps = {
   currentUserId: string;
   currentUserName: string;
   refreshTrigger: number;
+  mixOrder?: boolean;
 };
 
 const BG_MAP: Record<string, string> = {
@@ -56,10 +80,10 @@ const BG_MAP: Record<string, string> = {
 
 function parsePostMetadata(rawContent: string | null) {
   const safe = rawContent ?? "";
-  const match = safe.match(/^\[\[([^\]]+)\]\]\s*([\s\S]*)$/);
+  const match = safe.match(/^\[\[([^\]]*)\]\]\s*([\s\S]*)$/);
   if (!match) {
     return {
-      cleanText: safe,
+      cleanText: safe.replace(/\[\[[^\]]*\]\]/g, "").trim(),
       bgClass: null,
       fontClass: "font-sans",
       videoCategory: null,
@@ -75,19 +99,19 @@ function parsePostMetadata(rawContent: string | null) {
 
   for (const tag of tags) {
     if (tag.startsWith("bg:")) {
-      const key = tag.slice(3);
+      const key = tag.slice(3).trim();
       bgClass = BG_MAP[key] ?? null;
     } else if (tag.startsWith("font:")) {
-      fontClass = tag.slice(5);
+      fontClass = tag.slice(5).trim() || "font-sans";
     } else if (tag.startsWith("cat:")) {
-      videoCategory = tag.slice(4);
+      videoCategory = tag.slice(4).trim();
     } else if (tag === "type:reel") {
       isReel = true;
     }
   }
 
   return {
-    cleanText: match[2],
+    cleanText: match[2].trim(),
     bgClass,
     fontClass,
     videoCategory,
@@ -109,14 +133,69 @@ function formatRelativeTime(iso: string) {
   return `${days}d ago`;
 }
 
+function interleaveMixedFeed(items: EnrichedPost[]): EnrichedPost[] {
+  if (items.length <= 2) return items;
+  const recentHalf = items.slice(0, Math.ceil(items.length / 2));
+  const olderHalf = items.slice(Math.ceil(items.length / 2)).reverse();
+  const mixed: EnrichedPost[] = [];
+  const maxLen = Math.max(recentHalf.length, olderHalf.length);
+
+  for (let i = 0; i < maxLen; i++) {
+    if (recentHalf[i]) mixed.push(recentHalf[i]);
+    if (olderHalf[i]) mixed.push(olderHalf[i]);
+  }
+  return mixed;
+}
+
+function readLocalReactionMap(userId: string): Record<string, ReactionKind> {
+  if (!userId) return {};
+  try {
+    const parsed = JSON.parse(
+      localStorage.getItem(`pojax_my_reactions_${userId}`) || "{}"
+    );
+    const cleaned: Record<string, ReactionKind> = {};
+    for (const [postId, val] of Object.entries(parsed)) {
+      const norm = normalizeReaction(val);
+      if (norm) cleaned[postId] = norm;
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalReaction(
+  userId: string,
+  postId: string,
+  reaction: ReactionKind | null
+) {
+  if (!userId) return;
+  try {
+    const current = readLocalReactionMap(userId);
+    if (reaction) {
+      current[postId] = reaction;
+    } else {
+      delete current[postId];
+    }
+    localStorage.setItem(
+      `pojax_my_reactions_${userId}`,
+      JSON.stringify(current)
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export default function FeedTimeline({
   currentUserId,
   currentUserName,
   refreshTrigger,
+  mixOrder = true,
 }: FeedTimelineProps) {
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [pickerPostId, setPickerPostId] = useState<string | null>(null);
   const [openCommentsPostId, setOpenCommentsPostId] = useState<string | null>(
     null
   );
@@ -124,6 +203,33 @@ export default function FeedTimeline({
   const [expandedPostIds, setExpandedPostIds] = useState<Record<string, boolean>>(
     {}
   );
+  const [syncTick, setSyncTick] = useState(0);
+
+  // Sync reactions across tabs/pages via real-time DB subscription & window focus
+  useEffect(() => {
+    const supabase = createClient();
+
+    const channel = supabase
+      .channel("pojax-reactions-sync")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "post_reactions" },
+        () => {
+          setSyncTick((t) => t + 1);
+        }
+      )
+      .subscribe();
+
+    function onFocus() {
+      setSyncTick((t) => t + 1);
+    }
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      supabase.removeChannel(channel);
+    };
+  }, []);
 
   useEffect(() => {
     const supabase = createClient();
@@ -139,7 +245,7 @@ export default function FeedTimeline({
           "id, user_id, content, created_at, media_path, media_type, media_bucket, visibility"
         )
         .order("created_at", { ascending: false })
-        .limit(25);
+        .limit(30);
 
       if (cancelled) return;
 
@@ -194,6 +300,7 @@ export default function FeedTimeline({
       nameMap.set(currentUserId, currentUserName);
 
       const savedSet = new Set((saved ?? []).map((s) => s.post_id));
+      const localReactions = readLocalReactionMap(currentUserId);
 
       const enriched: EnrichedPost[] = await Promise.all(
         rows.map(async (row) => {
@@ -213,6 +320,19 @@ export default function FeedTimeline({
           const postReactions = (reactions ?? []).filter(
             (r) => r.post_id === row.id
           );
+          const myReactionRow = postReactions.find(
+            (r) => r.user_id === currentUserId
+          );
+          const dbReaction = normalizeReaction(myReactionRow?.reaction_type);
+          const resolvedMyReaction =
+            dbReaction ?? localReactions[row.id] ?? null;
+
+          const baseCount = postReactions.length;
+          const adjustedCount =
+            !dbReaction && localReactions[row.id]
+              ? Math.max(1, baseCount + 1)
+              : baseCount;
+
           const postComments = (comments ?? [])
             .filter((c) => c.post_id === row.id)
             .map((c) => ({
@@ -232,17 +352,17 @@ export default function FeedTimeline({
             videoCategory: parsed.videoCategory,
             isReel: parsed.isReel,
             resolvedMediaUrl,
-            likeCount: postReactions.length,
-            likedByMe: postReactions.some((r) => r.user_id === currentUserId),
+            reactionCount: adjustedCount,
+            myReaction: resolvedMyReaction,
             savedByMe: savedSet.has(row.id),
-            viewCount: Math.max(1, postReactions.length + postComments.length + 1),
+            viewCount: Math.max(1, adjustedCount + postComments.length + 1),
             comments: postComments,
           };
         })
       );
 
       if (!cancelled) {
-        setPosts(enriched);
+        setPosts(mixOrder ? interleaveMixedFeed(enriched) : enriched);
         setLoading(false);
       }
     }
@@ -252,19 +372,22 @@ export default function FeedTimeline({
     return () => {
       cancelled = true;
     };
-  }, [currentUserId, currentUserName, refreshTrigger]);
+  }, [currentUserId, currentUserName, refreshTrigger, mixOrder, syncTick]);
 
-  async function handleToggleLike(post: EnrichedPost) {
+  async function handleSelectReaction(post: EnrichedPost, chosen: ReactionKind) {
     const supabase = createClient();
+    setPickerPostId(null);
 
-    if (post.likedByMe) {
+    // Clicking the same active reaction removes it (returns to black & white)
+    if (post.myReaction === chosen) {
+      writeLocalReaction(currentUserId, post.id, null);
       setPosts((prev) =>
         prev.map((p) =>
           p.id === post.id
             ? {
                 ...p,
-                likedByMe: false,
-                likeCount: Math.max(0, p.likeCount - 1),
+                myReaction: null,
+                reactionCount: Math.max(0, p.reactionCount - 1),
               }
             : p
         )
@@ -277,18 +400,41 @@ export default function FeedTimeline({
       return;
     }
 
+    const hadReaction = post.myReaction !== null;
+    writeLocalReaction(currentUserId, post.id, chosen);
+
     setPosts((prev) =>
       prev.map((p) =>
         p.id === post.id
-          ? { ...p, likedByMe: true, likeCount: p.likeCount + 1 }
+          ? {
+              ...p,
+              myReaction: chosen,
+              reactionCount: hadReaction ? p.reactionCount : p.reactionCount + 1,
+            }
           : p
       )
     );
-    await supabase.from("post_reactions").insert({
-      post_id: post.id,
-      user_id: currentUserId,
-      reaction_type: "like",
-    });
+
+    const { data: existingRow } = await supabase
+      .from("post_reactions")
+      .select("id")
+      .eq("post_id", post.id)
+      .eq("user_id", currentUserId)
+      .maybeSingle();
+
+    if (existingRow) {
+      await supabase
+        .from("post_reactions")
+        .update({ reaction_type: chosen })
+        .eq("post_id", post.id)
+        .eq("user_id", currentUserId);
+    } else {
+      await supabase.from("post_reactions").insert({
+        post_id: post.id,
+        user_id: currentUserId,
+        reaction_type: chosen,
+      });
+    }
   }
 
   async function handleToggleSave(post: EnrichedPost) {
@@ -405,8 +551,7 @@ export default function FeedTimeline({
           Your feed is quiet for now
         </p>
         <p className="mt-1 text-xs text-slate-400">
-          Discover people and content to get started, or tap WHAT&apos;S ON YOUR
-          MIND above to share your first post.
+          Tap WHAT&apos;S ON YOUR MIND above to share a post, photo, or video.
         </p>
       </div>
     );
@@ -422,10 +567,14 @@ export default function FeedTimeline({
             ? `${post.cleanText.slice(0, 260)}...`
             : post.cleanText;
 
+        const activeReactionMeta = post.myReaction
+          ? REACTION_OPTIONS.find((r) => r.type === post.myReaction) ?? null
+          : null;
+
         return (
           <article
             key={post.id}
-            className="overflow-hidden rounded-2xl border border-slate-800 bg-[#0b1628] shadow-sm"
+            className="relative overflow-visible rounded-2xl border border-slate-800 bg-[#0b1628] shadow-sm"
           >
             <div className="flex items-center justify-between gap-3 border-b border-slate-800/80 px-4 py-3">
               <Link
@@ -463,7 +612,6 @@ export default function FeedTimeline({
                   <button
                     type="button"
                     onClick={() => handleDeleteOwnPost(post.id)}
-                    title="Delete your post"
                     className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
                   >
                     Delete
@@ -525,18 +673,64 @@ export default function FeedTimeline({
               )}
             </div>
 
+            {pickerPostId === post.id && (
+              <div className="mx-3 mb-2 flex items-center justify-around rounded-full border border-cyan-500/40 bg-[#050914] px-2 py-1.5 shadow-xl">
+                {REACTION_OPTIONS.map((item) => (
+                  <button
+                    key={item.type}
+                    type="button"
+                    onClick={() => handleSelectReaction(post, item.type)}
+                    className="flex flex-col items-center rounded-full px-2 py-1 transition hover:scale-125"
+                    title={item.label}
+                  >
+                    <span className="text-lg">{item.emoji}</span>
+                    <span className="text-[10px] font-bold text-slate-300">
+                      {item.label}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="grid grid-cols-4 border-t border-slate-800/80 px-2 py-1.5 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => handleToggleLike(post)}
-                className={`rounded-xl py-2 transition ${
-                  post.likedByMe
-                    ? "text-cyan-300"
-                    : "text-slate-300 hover:bg-slate-800/60"
-                }`}
-              >
-                {post.likedByMe ? "Liked" : "Like"} ({post.likeCount})
-              </button>
+              <div className="flex items-center justify-center">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSelectReaction(post, post.myReaction ?? "like")
+                  }
+                  className={`flex items-center gap-1 rounded-l-xl py-2 pl-2 pr-1 transition ${
+                    activeReactionMeta
+                      ? `${activeReactionMeta.activeColor} font-black`
+                      : "text-white hover:text-slate-300"
+                  }`}
+                >
+                  <span
+                    className={
+                      activeReactionMeta ? "" : "grayscale contrast-200"
+                    }
+                  >
+                    {activeReactionMeta ? activeReactionMeta.emoji : "👍"}
+                  </span>
+                  <span>
+                    {activeReactionMeta ? activeReactionMeta.label : "React"} (
+                    {post.reactionCount})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Choose reaction"
+                  title="Choose reaction (Like, Love, Laugh, Care, Sad, Angry)"
+                  onClick={() =>
+                    setPickerPostId((prev) =>
+                      prev === post.id ? null : post.id
+                    )
+                  }
+                  className="rounded-r-xl px-1.5 py-2 text-[10px] text-slate-400 hover:text-cyan-300"
+                >
+                  ▾
+                </button>
+              </div>
 
               <button
                 type="button"

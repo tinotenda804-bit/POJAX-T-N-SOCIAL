@@ -17,7 +17,7 @@ type DashboardShellProps = {
   suggestedMembers: SuggestedMemberItem[];
   suggestedGroups: SuggestedGroupItem[];
   signingOut: boolean;
-  onSignOut: () => void;
+  onSignOut: (mode: "switch_account" | "remove_device") => void;
   onOpenLiveStudio: () => void;
   onOpenServiceInfo: (service: {
     title: string;

@@ -36,9 +36,6 @@ export default function DashboardPage() {
 
   // Interactive Modals
   const [composerOpen, setComposerOpen] = useState(false);
-  const [composerInitialTab, setComposerInitialTab] = useState<
-    "text" | "photo" | "video"
-  >("text");
   const [liveStudioOpen, setLiveStudioOpen] = useState(false);
   const [serviceModal, setServiceModal] = useState<{
     title: string;
@@ -94,9 +91,31 @@ export default function DashboardPage() {
     };
   }, [router]);
 
-  async function handleSignOut() {
+  async function handleSignOut(mode: "switch_account" | "remove_device") {
     setSigningOut(true);
     const supabase = createClient();
+
+    if (mode === "switch_account" && user) {
+      try {
+        localStorage.setItem(
+          "pojax_saved_quick_account",
+          JSON.stringify({
+            email: user.email,
+            displayName: user.displayName,
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    } else {
+      try {
+        localStorage.removeItem("pojax_saved_quick_account");
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
     const { error } = await supabase.auth.signOut();
 
     if (error) {
@@ -106,11 +125,6 @@ export default function DashboardPage() {
     }
 
     router.replace("/login");
-  }
-
-  function openComposer(tab: "text" | "photo" | "video") {
-    setComposerInitialTab(tab);
-    setComposerOpen(true);
   }
 
   async function handleStatusReplyToMessages(payload: {
@@ -124,7 +138,6 @@ export default function DashboardPage() {
     if (!user) return;
     const supabase = createClient();
 
-    // Send notification & store message payload with status thumbnail metadata for Messages inbox
     await supabase.from("member_notifications").insert({
       recipient_id: payload.recipientId,
       actor_id: user.id,
@@ -196,45 +209,18 @@ export default function DashboardPage() {
           </div>
         )}
 
-        {/* 1. "WHAT'S ON YOUR MIND..." Post Creation Box (Matches PDF Wireframe Position) */}
-        <section
-          aria-label="Create a post"
-          className="rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5"
-        >
+        {/* 1. Clean Single-Bar "WHAT'S ON YOUR MIND......." Button (No Extra Buttons Underneath) */}
+        <section aria-label="Create a post">
           <button
             type="button"
-            onClick={() => openComposer("text")}
-            className="w-full rounded-xl border border-cyan-500/30 bg-[#050914] px-4 py-3 text-center text-xs font-black tracking-[0.14em] text-slate-200 transition hover:border-cyan-400 hover:text-cyan-300"
+            onClick={() => setComposerOpen(true)}
+            className="w-full rounded-2xl border border-cyan-500/40 bg-[#0b1628] px-4 py-3.5 text-center text-xs font-black tracking-[0.14em] text-slate-100 shadow-sm transition hover:border-cyan-400 hover:text-cyan-300"
           >
             WHAT&apos;S ON YOUR MIND............
           </button>
-
-          <div className="mt-3 grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => openComposer("text")}
-              className="rounded-xl border border-slate-700/80 bg-[#050914] py-2 text-xs font-bold text-slate-200 transition hover:border-cyan-400 hover:text-cyan-300"
-            >
-              Styled Text
-            </button>
-            <button
-              type="button"
-              onClick={() => openComposer("photo")}
-              className="rounded-xl border border-slate-700/80 bg-[#050914] py-2 text-xs font-bold text-slate-200 transition hover:border-cyan-400 hover:text-cyan-300"
-            >
-              Photo
-            </button>
-            <button
-              type="button"
-              onClick={() => openComposer("video")}
-              className="rounded-xl border border-slate-700/80 bg-[#050914] py-2 text-xs font-bold text-slate-200 transition hover:border-cyan-400 hover:text-cyan-300"
-            >
-              Video / Reel
-            </button>
-          </div>
         </section>
 
-        {/* 2. SEE MI 24-Hour Status Row (First Circle = SEE MI, Others = Mutual Follow-Backs) */}
+        {/* 2. SEE MI 24-Hour Status Row */}
         <SeeMiSection
           currentUserId={user.id}
           currentUserName={user.displayName}
@@ -242,14 +228,17 @@ export default function DashboardPage() {
           onStatusReplyToMessages={handleStatusReplyToMessages}
         />
 
-        {/* 3. Main Social Feed Timeline (Text with backgrounds/fonts, Photos, Videos & Reels) */}
-        <section aria-labelledby="feeds-heading" className="space-y-3">
+        {/* 3. Home Mixed Discovery Feed (Mixes Old & New Posts, Videos & Reels) */}
+        <section aria-labelledby="home-feed-heading" className="space-y-3">
           <div className="flex items-center justify-between px-1">
-            <h1 id="feeds-heading" className="text-sm font-black tracking-wider text-white">
-              FEEDS · LATEST
+            <h1
+              id="home-feed-heading"
+              className="text-sm font-black tracking-wider text-white"
+            >
+              HOME · FOR YOU
             </h1>
             <span className="text-[11px] text-slate-400">
-              Newest posts first
+              Mixed posts, videos &amp; Reels
             </span>
           </div>
 
@@ -257,14 +246,15 @@ export default function DashboardPage() {
             currentUserId={user.id}
             currentUserName={user.displayName}
             refreshTrigger={feedRefreshKey}
+            mixOrder={true}
           />
         </section>
       </div>
 
-      {/* Rich Post Composer Modal */}
+      {/* Rich Post Composer Modal (Contains Styled Text, Photo & Video/Reel inside) */}
       <PostComposerModal
         open={composerOpen}
-        initialTab={composerInitialTab}
+        initialTab="text"
         onClose={() => setComposerOpen(false)}
         userId={user.id}
         userName={user.displayName}
@@ -280,7 +270,7 @@ export default function DashboardPage() {
         onLiveSummaryPosted={() => setFeedRefreshKey((k) => k + 1)}
       />
 
-      {/* POJAX Services Preview Modal (News, Market, Academy, Jobs, Games) */}
+      {/* POJAX Services Preview Modal */}
       {serviceModal && (
         <div
           role="dialog"

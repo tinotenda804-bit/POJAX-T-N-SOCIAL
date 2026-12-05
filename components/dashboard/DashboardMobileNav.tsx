@@ -3,12 +3,12 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-const MOBILE_TABS = [
-  { id: "home", label: "Home", href: "/dashboard" },
-  { id: "feeds", label: "FEEDS", href: "/social" },
-  { id: "reels", label: "Reels", href: "/reels" },
-  { id: "groups", label: "Groups", href: "/groups" },
-  { id: "friends", label: "Friends", href: "/connections" },
+const MOBILE_ITEMS = [
+  { label: "Home", href: "/dashboard" },
+  { label: "Reels", href: "/reels" },
+  { label: "Friends", href: "/connections" },
+  { label: "Messages", href: "/messages" },
+  { label: "Profile", href: "/profile" },
 ];
 
 export default function DashboardMobileNav() {
@@ -17,28 +17,22 @@ export default function DashboardMobileNav() {
   return (
     <nav
       aria-label="Mobile bottom navigation"
-      className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-800 bg-[#050914]/95 px-2 py-1.5 backdrop-blur-xl lg:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-800 bg-[#050914]/95 px-2 py-2 backdrop-blur-xl lg:hidden"
     >
-      <ul className="mx-auto flex max-w-lg items-center justify-around">
-        {MOBILE_TABS.map((tab) => {
-          const isActive = pathname === tab.href;
-
+      <ul className="grid grid-cols-5 gap-1">
+        {MOBILE_ITEMS.map((item) => {
+          const active = pathname === item.href;
           return (
-            <li key={tab.id} className="flex-1">
+            <li key={item.href}>
               <Link
-                href={tab.href}
-                className={`flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-semibold transition ${
-                  isActive
-                    ? "text-cyan-300"
-                    : "text-slate-400 hover:text-white"
+                href={item.href}
+                className={`flex flex-col items-center justify-center rounded-xl py-1.5 text-[11px] font-bold transition ${
+                  active
+                    ? "bg-cyan-500/15 text-cyan-300"
+                    : "text-slate-300 hover:text-white"
                 }`}
               >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    isActive ? "bg-cyan-400" : "bg-transparent"
-                  }`}
-                />
-                <span>{tab.label}</span>
+                <span>{item.label}</span>
               </Link>
             </li>
           );
