@@ -2,7 +2,6 @@
 
 import type { ReactNode } from "react";
 import DashboardHeader from "./DashboardHeader";
-import DashboardMobileNav from "./DashboardMobileNav";
 import DashboardRightPanel from "./DashboardRightPanel";
 import DashboardSidebar from "./DashboardSidebar";
 import type {
@@ -40,7 +39,7 @@ export default function DashboardShell({
   children,
 }: DashboardShellProps) {
   return (
-    <div className="min-h-screen bg-[#050914] pb-20 text-white lg:pb-10">
+    <div className="min-h-screen bg-[#050914] pb-10 text-white">
       <DashboardHeader
         user={user}
         unreadNotifications={unreadNotifications}
@@ -61,8 +60,6 @@ export default function DashboardShell({
           groups={suggestedGroups}
         />
       </div>
-
-      <DashboardMobileNav />
     </div>
   );
 }

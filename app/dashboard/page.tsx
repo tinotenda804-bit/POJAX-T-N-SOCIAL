@@ -229,19 +229,7 @@ export default function DashboardPage() {
         />
 
         {/* 3. Home Mixed Discovery Feed (Mixes Old & New Posts, Videos & Reels) */}
-        <section aria-labelledby="home-feed-heading" className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h1
-              id="home-feed-heading"
-              className="text-sm font-black tracking-wider text-white"
-            >
-              HOME · FOR YOU
-            </h1>
-            <span className="text-[11px] text-slate-400">
-              Mixed posts, videos &amp; Reels
-            </span>
-          </div>
-
+        <section aria-label="Home feed" className="space-y-3">
           <FeedTimeline
             currentUserId={user.id}
             currentUserName={user.displayName}

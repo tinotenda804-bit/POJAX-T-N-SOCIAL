@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import Logo from "@/components/Logo";
@@ -36,6 +36,22 @@ export default function DashboardHeader({
   onOpenServiceInfo,
 }: DashboardHeaderProps) {
   const router = useRouter();
+  const featureBarRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startX: number;
+    startScrollLeft: number;
+    dragged: boolean;
+  }>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startScrollLeft: 0,
+    dragged: false,
+  });
+
+  const [isDraggingBar, setIsDraggingBar] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
@@ -46,6 +62,91 @@ export default function DashboardHeader({
   useEffect(() => {
     setUnreadCount(unreadNotifications);
   }, [unreadNotifications]);
+
+  function handleFeatureBarWheel(e: React.WheelEvent<HTMLDivElement>) {
+    const el = featureBarRef.current;
+    if (!el) return;
+    if (el.scrollWidth <= el.clientWidth) return;
+
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }
+  }
+
+  function handleFeatureBarPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const el = featureBarRef.current;
+    if (!el) return;
+
+    dragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startScrollLeft: el.scrollLeft,
+      dragged: false,
+    };
+  }
+
+  function handleFeatureBarPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const state = dragStateRef.current;
+    const el = featureBarRef.current;
+    if (!state.active || !el || state.pointerId !== e.pointerId) return;
+
+    const deltaX = e.clientX - state.startX;
+    if (!state.dragged && Math.abs(deltaX) > 6) {
+      state.dragged = true;
+      setIsDraggingBar(true);
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture errors on unsupported targets
+      }
+    }
+
+    if (state.dragged) {
+      el.scrollLeft = state.startScrollLeft - deltaX;
+    }
+  }
+
+  function finishFeatureBarDrag(e: React.PointerEvent<HTMLDivElement>) {
+    const state = dragStateRef.current;
+    const el = featureBarRef.current;
+    if (state.pointerId !== e.pointerId) return;
+
+    const wasDragged = state.dragged;
+    dragStateRef.current = {
+      active: false,
+      pointerId: null,
+      startX: 0,
+      startScrollLeft: 0,
+      dragged: false,
+    };
+
+    if (wasDragged) {
+      setIsDraggingBar(false);
+      if (el) {
+        try {
+          if (el.hasPointerCapture(e.pointerId)) {
+            el.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore release errors
+        }
+      }
+      window.setTimeout(() => {
+        dragStateRef.current.dragged = false;
+      }, 0);
+    }
+  }
+
+  function handleFeatureBarClickCapture(e: React.MouseEvent<HTMLDivElement>) {
+    if (dragStateRef.current.dragged) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragStateRef.current.dragged = false;
+    }
+  }
 
   async function handleOpenNotifications() {
     setNotifOpen((prev) => !prev);
@@ -256,9 +357,21 @@ export default function DashboardHeader({
 
         {/* Top Feature Bar — Always Visible on Desktop & Mobile */}
         <div className="border-t border-slate-800/80 bg-[#0b1628]/85">
-          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-1.5 overflow-x-auto px-3 py-2 sm:px-6">
+          <div
+            ref={featureBarRef}
+            onWheel={handleFeatureBarWheel}
+            onPointerDown={handleFeatureBarPointerDown}
+            onPointerMove={handleFeatureBarPointerMove}
+            onPointerUp={finishFeatureBarDrag}
+            onPointerCancel={finishFeatureBarDrag}
+            onClickCapture={handleFeatureBarClickCapture}
+            className={`mx-auto flex max-w-[1440px] touch-pan-x select-none items-center justify-start gap-2 overflow-x-auto overscroll-x-contain px-3 py-2 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden sm:px-6 ${
+              isDraggingBar ? "cursor-grabbing" : "cursor-grab"
+            }`}
+          >
             <Link
               href="/messages"
+              draggable={false}
               className="flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#050914] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-cyan-400 hover:text-cyan-300"
             >
               Messages
@@ -266,6 +379,7 @@ export default function DashboardHeader({
 
             <Link
               href="/reels"
+              draggable={false}
               className="flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#050914] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-cyan-400 hover:text-cyan-300"
             >
               Reels
@@ -287,6 +401,7 @@ export default function DashboardHeader({
 
             <Link
               href="/connections"
+              draggable={false}
               className="flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#050914] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-cyan-400 hover:text-cyan-300"
             >
               Friends

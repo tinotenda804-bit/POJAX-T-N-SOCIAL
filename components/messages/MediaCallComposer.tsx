@@ -33,6 +33,7 @@ type MediaCallComposerProps = {
   recipientAllowsDistance: boolean;
   presenceText: string;
   isOnline: boolean;
+  receivedStatusText?: string;
   disabled?: boolean;
   uploading?: boolean;
   blockedReason?: string | null;
@@ -97,6 +98,7 @@ export default function MediaCallComposer({
   recipientAllowsDistance,
   presenceText,
   isOnline,
+  receivedStatusText = "Received",
   disabled = false,
   uploading = false,
   blockedReason = null,
@@ -137,6 +139,7 @@ export default function MediaCallComposer({
   const vnSecondsRef = useRef<number>(0);
 
   const isBlockedChat = disabled || uploading || Boolean(blockedReason);
+  const hasTypedText = text.trim().length > 0;
 
   function cleanupAudioStream() {
     if (mediaStreamRef.current) {
@@ -175,6 +178,22 @@ export default function MediaCallComposer({
     return () => window.clearInterval(timer);
   }, [isRecordingVn]);
 
+  function handleTextChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const nextValue = e.target.value;
+    setText(nextValue);
+
+    if (nextValue.trim().length > 0) {
+      if (isRecordingVn) {
+        stopVoiceNote();
+      }
+      if (readyVn) {
+        setReadyVn(null);
+        setVnSeconds(0);
+        vnSecondsRef.current = 0;
+      }
+    }
+  }
+
   function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     setErrorMsg(null);
     const file = e.target.files?.[0];
@@ -206,7 +225,7 @@ export default function MediaCallComposer({
   }
 
   async function startVoiceNote() {
-    if (isBlockedChat) return;
+    if (isBlockedChat || hasTypedText) return;
     setErrorMsg(null);
     setReadyVn(null);
     setVnSeconds(0);
@@ -394,9 +413,9 @@ export default function MediaCallComposer({
       fileSizeLabel: attachedFile?.sizeLabel,
       fileKind: attachedFile?.kind,
       fileBlob: attachedFile?.file,
-      voiceNoteSeconds: readyVn?.seconds,
-      voiceNoteBlob: readyVn?.blob,
-      voiceNoteMimeType: readyVn?.mimeType,
+      voiceNoteSeconds: cleanText ? undefined : readyVn?.seconds,
+      voiceNoteBlob: cleanText ? undefined : readyVn?.blob,
+      voiceNoteMimeType: cleanText ? undefined : readyVn?.mimeType,
     });
 
     setText("");
@@ -433,7 +452,28 @@ export default function MediaCallComposer({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
+          <span
+            title={receivedStatusText}
+            className="inline-flex items-center gap-1 rounded-full border border-slate-700/80 bg-[#050914] px-2.5 py-1 text-[11px] font-bold text-[#67e8f9]"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              className="h-3.5 w-3.5"
+              aria-hidden="true"
+            >
+              <path
+                d="M20 6 9 17l-5-5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>{receivedStatusText}</span>
+          </span>
+
           {callMode === "none" ? (
             <>
               <button
@@ -668,47 +708,49 @@ export default function MediaCallComposer({
           </svg>
         </button>
 
-        <button
-          type="button"
-          disabled={isBlockedChat}
-          onClick={() => {
-            if (isRecordingVn) {
-              stopVoiceNote();
-            } else {
-              void startVoiceNote();
+        {!hasTypedText && (
+          <button
+            type="button"
+            disabled={isBlockedChat}
+            onClick={() => {
+              if (isRecordingVn) {
+                stopVoiceNote();
+              } else {
+                void startVoiceNote();
+              }
+            }}
+            title={
+              isRecordingVn
+                ? `Stop Voice Note (${vnSeconds}s)`
+                : "Voice Note (Max 59s)"
             }
-          }}
-          title={
-            isRecordingVn
-              ? `Stop Voice Note (${vnSeconds}s)`
-              : "Voice Note (Max 59s)"
-          }
-          aria-label="Voice Note Microphone"
-          className={`flex h-10 shrink-0 items-center justify-center gap-1 rounded-full border px-3 transition disabled:opacity-40 ${
-            isRecordingVn
-              ? "border-[#06b6d4] bg-[#06b6d4]/20 text-[#67e8f9]"
-              : "border-slate-700 bg-[#050914] text-slate-200 hover:border-[#06b6d4] hover:text-[#67e8f9]"
-          }`}
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="currentColor"
-            className="h-4 w-4"
-            aria-hidden="true"
+            aria-label="Voice Note Microphone"
+            className={`flex h-10 shrink-0 items-center justify-center gap-1 rounded-full border px-3 transition disabled:opacity-40 ${
+              isRecordingVn
+                ? "border-[#06b6d4] bg-[#06b6d4]/20 text-[#67e8f9]"
+                : "border-slate-700 bg-[#050914] text-slate-200 hover:border-[#06b6d4] hover:text-[#67e8f9]"
+            }`}
           >
-            <path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V20H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 12Z" />
-          </svg>
-          {isRecordingVn && (
-            <span className="text-[11px] font-black">{vnSeconds}s</span>
-          )}
-        </button>
+            <svg
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              className="h-4 w-4"
+              aria-hidden="true"
+            >
+              <path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V20H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 12Z" />
+            </svg>
+            {isRecordingVn && (
+              <span className="text-[11px] font-black">{vnSeconds}s</span>
+            )}
+          </button>
+        )}
 
         <input
           type="text"
           value={text}
           disabled={isBlockedChat}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={`Aa · Message ${recipientName}`}
+          onChange={handleTextChange}
+          placeholder={`Message ${recipientName}`}
           className="min-w-0 flex-1 rounded-full border border-slate-700 bg-[#050914] px-4 py-2.5 text-sm text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4] disabled:opacity-40"
         />
 
