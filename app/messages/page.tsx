@@ -5,7 +5,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 import AvatarCircle from "@/components/pojax/AvatarCircle";
 import ConfirmDeleteModal from "@/components/pojax/ConfirmDeleteModal";
-import PojaxNavBar from "@/components/pojax/PojaxNavBar";
+import PojaxMobileShell from "@/components/pojax/PojaxMobileShell";
 import MediaCallComposer, {
   OutgoingMessageDraft,
 } from "@/components/messages/MediaCallComposer";
@@ -169,7 +169,7 @@ function buildPreviewFromMessage(msg: PersistedChatMessage): string {
     msg.attachmentLabel ||
     (msg.mapUrl ? "Shared a map location" : "") ||
     msg.text ||
-    "New chat or conversation"
+    "New chat"
   );
 }
 
@@ -282,7 +282,7 @@ export default function MessagesPage() {
         const { data: profileRows, error: profErr } = await supabase
           .from("member_public_profiles")
           .select("*")
-          .limit(60);
+          .limit(80);
 
         if (!active || profErr) {
           setLoadingUsers(false);
@@ -290,43 +290,47 @@ export default function MessagesPage() {
         }
 
         const baseNow = Date.now();
-        const mappedUsers: UserThread[] = (profileRows || [])
-          .map((row, idx) => {
-            const r = row as Record<string, unknown>;
-            const uid = String(r.user_id || r.id || "").trim();
-            const isPrivate = Boolean(r.is_private);
-            const rawUsername = String(r.username || "")
-              .trim()
-              .replace(/^@+/, "");
-            const realName = String(
-              r.full_name || r.display_name || r.name || rawUsername || "User"
-            ).trim();
-            const rawAvatar =
-              typeof r.avatar_url === "string" && r.avatar_url.trim()
-                ? r.avatar_url.trim()
-                : null;
+        const seenIds = new Set<string>();
+        const mappedUsers: UserThread[] = [];
 
-            return {
-              userId: uid,
-              name: isPrivate ? "Private Account" : realName,
-              handle: isPrivate
-                ? "@private"
-                : rawUsername
-                ? `@${rawUsername}`
-                : "@user",
-              avatarUrl: isPrivate ? null : rawAvatar,
-              isPrivate,
-              messagePrivacy: parsePrivacyMode(r.message_privacy),
-              isOnline: idx % 2 === 0,
-              lastActiveAt: baseNow - (idx + 1) * 6 * 60000,
-              unreadCount: 0,
-              starred: false,
-              allowsDistance: !isPrivate,
-              coords: null,
-              previewText: "New chat or conversation",
-            };
-          })
-          .filter((u) => Boolean(u.userId) && u.userId !== authedId);
+        for (let idx = 0; idx < (profileRows || []).length; idx++) {
+          const r = (profileRows || [])[idx] as Record<string, unknown>;
+          const uid = String(r.user_id || r.id || "").trim();
+          if (!uid || uid === authedId || seenIds.has(uid)) continue;
+          seenIds.add(uid);
+
+          const isPrivate = Boolean(r.is_private);
+          const rawUsername = String(r.username || "")
+            .trim()
+            .replace(/^@+/, "");
+          const realName = String(
+            r.full_name || r.display_name || r.name || rawUsername || "User"
+          ).trim();
+          const rawAvatar =
+            typeof r.avatar_url === "string" && r.avatar_url.trim()
+              ? r.avatar_url.trim()
+              : null;
+
+          mappedUsers.push({
+            userId: uid,
+            name: isPrivate ? "Private Account" : realName,
+            handle: isPrivate
+              ? "@private"
+              : rawUsername
+              ? `@${rawUsername}`
+              : "@user",
+            avatarUrl: isPrivate ? null : rawAvatar,
+            isPrivate,
+            messagePrivacy: parsePrivacyMode(r.message_privacy),
+            isOnline: idx % 2 === 0,
+            lastActiveAt: baseNow - (idx + 1) * 6 * 60000,
+            unreadCount: 0,
+            starred: false,
+            allowsDistance: !isPrivate,
+            coords: null,
+            previewText: "New chat",
+          });
+        }
 
         setThreads(mappedUsers);
         if (mappedUsers.length > 0) {
@@ -514,7 +518,7 @@ export default function MessagesPage() {
       return "Sign in to send messages on POJAX.";
     }
     if (!activeThread) {
-      return "Select a person from the list or use + to start a new chat.";
+      return "Select a person from the list or tap New Chat.";
     }
     if (activeThread.messagePrivacy === "nobody") {
       return `${activeThread.name} has disabled incoming messages.`;
@@ -744,105 +748,71 @@ export default function MessagesPage() {
   }, [threads, newMsgQuery]);
 
   return (
-    <main className="min-h-screen bg-[#050914] px-4 py-6 text-white">
-      <div className="mx-auto max-w-4xl space-y-5">
-        <PojaxNavBar />
-
-        <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#0b1628] p-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <Link
-                href="/dashboard"
-                className="flex h-9 items-center gap-1 rounded-full border border-slate-700 bg-[#050914] px-3.5 text-xs font-black text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-              >
-                <span>&lt;</span>
-                <span>Messages</span>
-              </Link>
-              <div>
-                <h1 className="text-base font-black tracking-tight text-white">
-                  POJAX <span className="text-[#06b6d4]">MESSENGER</span>
-                </h1>
-                <p className="text-[11px] text-[#94a3b8]">
-                  New chat or conversation · Free messages, 59s VN &amp; up to 50 MB files
-                </p>
-              </div>
+    <PojaxMobileShell
+      onCreateClick={() => setNewMsgOpen((prev) => !prev)}
+      createLabel="+ Chat"
+    >
+      <div className="space-y-4">
+        <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5 sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h1 className="text-base font-black tracking-tight text-white">
+                POJAX <span className="text-[#06b6d4]">MESSENGER</span>
+              </h1>
+              <p className="truncate text-[11px] text-[#94a3b8]">
+                59s VN · Up to 50 MB files · Location sharing
+              </p>
             </div>
 
-            <div className="flex items-center gap-2">
-              <Link
-                href="/settings"
-                title="Message & Account Settings"
-                aria-label="Open Settings"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  className="h-4 w-4"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-                </svg>
-              </Link>
-
-              <button
-                type="button"
-                onClick={() => setNewMsgOpen((prev) => !prev)}
-                aria-label="New chat or conversation"
-                title="New chat or conversation"
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-[#06b6d4] text-lg font-black text-[#050914] transition hover:bg-[#67e8f9]"
-              >
-                +
-              </button>
-            </div>
+            <Link
+              href="/settings"
+              className="rounded-full border border-slate-700 bg-[#050914] px-3 py-1.5 text-xs font-bold text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+            >
+              Privacy
+            </Link>
           </div>
 
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => setFilterMode("all")}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
+              className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${
                 filterMode === "all"
                   ? "bg-[#06b6d4] text-[#050914]"
                   : "border border-slate-700 bg-[#050914] text-slate-200 hover:border-[#06b6d4]"
               }`}
             >
-              All Messages ({totalUnread})
+              All ({totalUnread})
             </button>
             <button
               type="button"
               onClick={() => setFilterMode("unread")}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
+              className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${
                 filterMode === "unread"
                   ? "bg-[#06b6d4] text-[#050914]"
                   : "border border-slate-700 bg-[#050914] text-slate-200 hover:border-[#06b6d4]"
               }`}
             >
-              Unread Messages ({totalUnread})
+              Unread ({totalUnread})
             </button>
             <button
               type="button"
               onClick={() => setFilterMode("starred")}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
+              className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${
                 filterMode === "starred"
                   ? "bg-[#06b6d4] text-[#050914]"
                   : "border border-slate-700 bg-[#050914] text-slate-200 hover:border-[#06b6d4]"
               }`}
             >
-              Starred People ({starredCount})
+              Starred ({starredCount})
             </button>
           </div>
         </section>
 
         {newMsgOpen && (
-          <section className="space-y-3 rounded-2xl border border-cyan-500/30 bg-[#0b1628] p-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-black text-white">
-                New chat or conversation
-              </h2>
+          <section className="space-y-3 rounded-2xl border border-cyan-500/30 bg-[#0b1628] p-3.5 sm:p-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-black text-white">Start a Chat</h2>
               <button
                 type="button"
                 onClick={() => setNewMsgOpen(false)}
@@ -856,7 +826,7 @@ export default function MessagesPage() {
               type="text"
               value={newMsgQuery}
               onChange={(e) => setNewMsgQuery(e.target.value)}
-              placeholder="Search name (e.g. Ba) or @username..."
+              placeholder="Search name or @username..."
               className="w-full rounded-xl border border-slate-700 bg-[#050914] px-3.5 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
             />
 
@@ -874,25 +844,25 @@ export default function MessagesPage() {
                       selectThread(person.userId);
                       setNewMsgOpen(false);
                     }}
-                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-[#050914]"
+                    className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-[#050914]"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <AvatarCircle
                         name={person.name}
                         avatarUrl={person.avatarUrl}
                         sizeClassName="h-8 w-8"
                       />
-                      <div>
-                        <p className="text-xs font-bold text-white">
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-bold text-white">
                           {person.name}
                         </p>
-                        <p className="text-[11px] text-[#06b6d4]">
+                        <p className="truncate text-[11px] text-[#06b6d4]">
                           {person.handle}
                         </p>
                       </div>
                     </div>
-                    <span className="text-xs font-bold text-[#06b6d4]">
-                      New chat or conversation
+                    <span className="shrink-0 text-xs font-bold text-[#06b6d4]">
+                      Open
                     </span>
                   </button>
                 ))
@@ -902,14 +872,14 @@ export default function MessagesPage() {
         )}
 
         <div className="grid gap-4 md:grid-cols-12">
-          <aside className="space-y-1 rounded-2xl border border-slate-800 bg-[#0b1628] p-3 md:col-span-5">
+          <aside className="space-y-1.5 rounded-2xl border border-slate-800 bg-[#0b1628] p-2.5 sm:p-3 md:col-span-5">
             {loadingUsers ? (
               <p className="py-8 text-center text-xs text-[#94a3b8]">
                 Loading conversations...
               </p>
             ) : visibleThreads.length === 0 ? (
               <div className="space-y-2 py-8 text-center text-xs text-[#94a3b8]">
-                <p>No other profiles found yet.</p>
+                <p>No conversations in this view yet.</p>
                 <Link
                   href="/explore"
                   className="inline-block font-bold text-[#06b6d4] underline"
@@ -929,7 +899,7 @@ export default function MessagesPage() {
                 return (
                   <div
                     key={person.userId}
-                    className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-2.5 transition ${
+                    className={`flex items-center justify-between gap-3 rounded-xl px-2.5 py-2.5 transition ${
                       isSelected ? "bg-[#050914]" : "hover:bg-[#050914]/60"
                     }`}
                   >
@@ -942,10 +912,10 @@ export default function MessagesPage() {
                         <AvatarCircle
                           name={person.name}
                           avatarUrl={person.avatarUrl}
-                          sizeClassName="h-11 w-11"
+                          sizeClassName="h-10 w-10"
                         />
                         <span
-                          className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#0b1628] ${
+                          className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[#0b1628] ${
                             person.isOnline ? "bg-emerald-400" : "bg-amber-300"
                           }`}
                         />
@@ -970,7 +940,7 @@ export default function MessagesPage() {
                       type="button"
                       onClick={() => toggleStar(person.userId)}
                       aria-label={`Star ${person.name}`}
-                      className={`text-sm transition ${
+                      className={`shrink-0 px-1 text-sm transition ${
                         person.starred
                           ? "text-amber-300"
                           : "text-slate-600 hover:text-amber-200"
@@ -984,18 +954,17 @@ export default function MessagesPage() {
             )}
           </aside>
 
-          <div className="space-y-4 md:col-span-7">
-            <section className="min-h-[240px] space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-4">
+          <div className="min-w-0 space-y-4 md:col-span-7">
+            <section className="min-h-[220px] space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5 sm:p-4">
               {!activeThread ? (
                 <p className="py-12 text-center text-xs text-[#94a3b8]">
-                  Select a person on the left or tap + for a new chat or
-                  conversation.
+                  Select a conversation on the left or tap + Chat.
                 </p>
               ) : threadMessages.length === 0 ? (
                 <p className="py-12 text-center text-xs text-[#94a3b8]">
-                  New chat or conversation with {activeThread.name}. Send a
-                  message, file (up to 50 MB), voice note (up to 59s), or
-                  location below.
+                  Start a conversation with {activeThread.name}. Send a message,
+                  file (up to 50 MB), voice note (up to 59s), or location
+                  below.
                 </p>
               ) : (
                 threadMessages.map((msg) => (
@@ -1019,7 +988,7 @@ export default function MessagesPage() {
                             <audio
                               controls
                               src={msg.mediaUrl}
-                              className="h-8 w-56 max-w-full"
+                              className="h-8 w-52 max-w-full"
                             />
                           ) : msg.storagePath ? (
                             <button
@@ -1059,7 +1028,9 @@ export default function MessagesPage() {
                         </div>
                       )}
                       {msg.text && (
-                        <p className="whitespace-pre-wrap text-sm">{msg.text}</p>
+                        <p className="whitespace-pre-wrap break-words text-sm">
+                          {msg.text}
+                        </p>
                       )}
                       {msg.staticMapUrl && (
                         <img
@@ -1078,7 +1049,7 @@ export default function MessagesPage() {
                           View on Google Maps
                         </a>
                       )}
-                      <div className="flex items-center justify-between gap-3 pt-1 text-[10px] opacity-80">
+                      <div className="flex items-center justify-between gap-4 pt-1 text-[10px] opacity-80">
                         <span>{msg.timeLabel}</span>
                         <button
                           type="button"
@@ -1126,6 +1097,6 @@ export default function MessagesPage() {
           onCancelNo={() => setPendingDeleteId(null)}
         />
       </div>
-    </main>
+    </PojaxMobileShell>
   );
 }
