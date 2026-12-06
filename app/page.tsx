@@ -1,8 +1,63 @@
+"use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { createClient } from "@/lib/supabase";
 import Logo from "@/components/Logo";
 
 export default function Home() {
+  const router = useRouter();
+  const [supabase] = useState(() => createClient());
+  const [checkingSession, setCheckingSession] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+
+    async function checkSession() {
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+
+        if (!active) return;
+
+        if (user) {
+          router.replace("/dashboard");
+          return;
+        }
+      } finally {
+        if (active) {
+          setCheckingSession(false);
+        }
+      }
+    }
+
+    void checkSession();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      if (session?.user) {
+        router.replace("/dashboard");
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [router, supabase]);
+
+  if (checkingSession) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#050914] px-6 text-white">
+        <p className="text-sm text-slate-400">Loading...</p>
+      </main>
+    );
+  }
+
   return (
     <main className="relative flex min-h-screen flex-col items-center overflow-hidden bg-[#050914] px-6 text-white">
 
