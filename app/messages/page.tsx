@@ -19,8 +19,10 @@ type UserThread = {
   isPrivate: boolean;
   messagePrivacy: MessagePrivacyMode;
   isOnline: boolean;
-  lastActiveAt: number;
+  lastLoginAt: number;
+  lastMessageAt: number;
   unreadCount: number;
+  messageCount: number;
   starred: boolean;
   blocked: boolean;
   restricted: boolean;
@@ -42,6 +44,8 @@ type PersistedChatMessage = {
   mapUrl?: string;
   staticMapUrl?: string | null;
   timeLabel: string;
+  createdAtMs: number;
+  isReadByMe: boolean;
   deletedForEveryone?: boolean;
   edited?: boolean;
   marked?: boolean;
@@ -59,6 +63,37 @@ type DeleteTarget =
 const STORAGE_BUCKET = "message-media";
 const SIGNED_URL_TTL_SECONDS = 900;
 const LONG_PRESS_MS = 450;
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+
+function getReadStorageKey(userId: string): string {
+  return `pojax-read-timestamps-${userId}`;
+}
+
+function loadReadMap(userId: string | null): Record<string, number> {
+  if (!userId || typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(getReadStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const map: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const ts = typeof v === "number" && Number.isFinite(v) ? v : 0;
+      if (ts > 0) map[k] = ts;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function saveReadMap(userId: string | null, map: Record<string, number>) {
+  if (!userId || typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(getReadStorageKey(userId), JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function parsePrivacyMode(raw: unknown): MessagePrivacyMode {
   if (
@@ -71,30 +106,43 @@ function parsePrivacyMode(raw: unknown): MessagePrivacyMode {
   return "everyone";
 }
 
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = new Date(raw).getTime();
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
 function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
-function formatRealtimePresence(
+function formatLoginPresence(
   isOnline: boolean,
-  lastActiveAt: number,
+  lastLoginAt: number,
   nowMs: number
 ): string {
   if (isOnline) return "Active now";
-  if (!nowMs || !lastActiveAt) return "Offline";
-  const diffMinutes = Math.max(
-    1,
-    Math.floor((nowMs - lastActiveAt) / 60000)
-  );
+  if (!nowMs || !lastLoginAt) return "Recently active";
+  const diffMs = Math.max(0, nowMs - lastLoginAt);
+  const diffMinutes = Math.floor(diffMs / 60000);
+  if (diffMinutes < 1) return "Just now";
   if (diffMinutes < 60) return `${diffMinutes}m`;
   const hours = Math.floor(diffMinutes / 60);
-  return `${hours}h`;
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
 }
 
 function normalizeMessageRow(
   row: Record<string, unknown>,
   authedId: string,
-  fallbackId: string
+  fallbackId: string,
+  readMap: Record<string, number>
 ): PersistedChatMessage {
   const senderId = String(
     row.sender_id || row.from_user_id || row.user_id || ""
@@ -151,9 +199,9 @@ function normalizeMessageRow(
       ? row.static_map_url.trim()
       : null;
 
-  const createdRaw = String(row.created_at || "");
-  const timeLabel = createdRaw
-    ? new Date(createdRaw).toLocaleTimeString([], {
+  const createdAtMs = parseTimestampMs(row.created_at);
+  const timeLabel = createdAtMs
+    ? new Date(createdAtMs).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       })
@@ -163,11 +211,21 @@ function normalizeMessageRow(
     row.deleted_for_everyone ?? row.is_deleted_for_everyone ?? false
   );
 
+  const isMe = senderId === authedId;
+  const dbReadAt = parseTimestampMs(row.read_at);
+  const dbIsRead = Boolean(row.is_read ?? false) || dbReadAt > 0;
+  const localReadUntil = readMap[senderId] || 0;
+  const isReadByMe =
+    isMe ||
+    dbIsRead ||
+    isDeletedForEveryone ||
+    (localReadUntil > 0 && (createdAtMs === 0 || createdAtMs <= localReadUntil));
+
   return {
     id: String(row.id || fallbackId),
     senderId,
     recipientId,
-    sender: senderId === authedId ? "me" : "them",
+    sender: isMe ? "me" : "them",
     text: isDeletedForEveryone ? "" : body,
     attachmentLabel: isDeletedForEveryone ? undefined : attachmentLabel,
     voiceNoteLabel: isDeletedForEveryone ? undefined : voiceNoteLabel,
@@ -176,25 +234,32 @@ function normalizeMessageRow(
     mapUrl: isDeletedForEveryone ? undefined : mapUrl,
     staticMapUrl: isDeletedForEveryone ? null : staticMapUrl,
     timeLabel,
+    createdAtMs,
+    isReadByMe,
     deletedForEveryone: isDeletedForEveryone,
   };
 }
 
 function buildPreviewFromMessage(msg: PersistedChatMessage): string {
-  if (msg.deletedForEveryone) return "Message deleted";
-  return (
+  if (msg.deletedForEveryone) {
+    return msg.sender === "me" ? "You: Message deleted" : "Message deleted";
+  }
+  const content =
     msg.voiceNoteLabel ||
     msg.attachmentLabel ||
     (msg.mapUrl ? "Shared a map location" : "") ||
     msg.text ||
-    "New chat or conversation"
-  );
+    "Sent a message";
+  return msg.sender === "me" ? `You: ${content}` : content;
 }
 
 export default function MessagesPage() {
   const [supabase] = useState(() => createClient());
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [connectedUserIds, setConnectedUserIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(
     () => new Set()
   );
   const [threads, setThreads] = useState<UserThread[]>([]);
@@ -211,11 +276,9 @@ export default function MessagesPage() {
   const [newMsgOpen, setNewMsgOpen] = useState(false);
   const [newMsgQuery, setNewMsgQuery] = useState("");
 
-  // Chat-specific settings menu state
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [chatNotice, setChatNotice] = useState<string | null>(null);
 
-  // Long-press message menu & inline edit state
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editDraftText, setEditDraftText] = useState("");
@@ -287,6 +350,63 @@ export default function MessagesPage() {
   }, []);
 
   useEffect(() => {
+    if (!currentUserId) return;
+
+    const presenceChannel = supabase.channel("pojax-online-presence", {
+      config: { presence: { key: currentUserId } },
+    });
+
+    const syncOnlineUsers = () => {
+      const state = presenceChannel.presenceState() as Record<
+        string,
+        Array<{ user_id?: string; online_at?: string }>
+      >;
+      const activeIds = new Set<string>();
+      const loginUpdates = new Map<string, number>();
+
+      for (const [key, metas] of Object.entries(state)) {
+        const uid = String(metas?.[0]?.user_id || key || "").trim();
+        if (uid) {
+          activeIds.add(uid);
+          const loginTs = parseTimestampMs(metas?.[0]?.online_at);
+          if (loginTs > 0) loginUpdates.set(uid, loginTs);
+        }
+      }
+
+      setOnlineUserIds(activeIds);
+      if (loginUpdates.size > 0) {
+        setThreads((prev) =>
+          prev.map((t) => {
+            const seenTs = loginUpdates.get(t.userId);
+            if (!seenTs) return t;
+            return {
+              ...t,
+              lastLoginAt: Math.max(t.lastLoginAt, seenTs),
+            };
+          })
+        );
+      }
+    };
+
+    presenceChannel
+      .on("presence", { event: "sync" }, syncOnlineUsers)
+      .on("presence", { event: "join" }, syncOnlineUsers)
+      .on("presence", { event: "leave" }, syncOnlineUsers)
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED") {
+          await presenceChannel.track({
+            user_id: currentUserId,
+            online_at: new Date().toISOString(),
+          });
+        }
+      });
+
+    return () => {
+      void supabase.removeChannel(presenceChannel);
+    };
+  }, [supabase, currentUserId]);
+
+  useEffect(() => {
     let active = true;
 
     async function loadUsersAndMessages() {
@@ -300,6 +420,7 @@ export default function MessagesPage() {
         if (!active) return;
         const authedId = user?.id ?? null;
         setCurrentUserId(authedId);
+        const readMap = loadReadMap(authedId);
 
         if (authedId) {
           const { data: followRows } = await supabase
@@ -332,7 +453,7 @@ export default function MessagesPage() {
 
         const baseNow = Date.now();
         const mappedUsers: UserThread[] = (profileRows || [])
-          .map((row, idx) => {
+          .map((row) => {
             const r = row as Record<string, unknown>;
             const uid = String(r.user_id || r.id || "").trim();
             const isPrivate = Boolean(r.is_private);
@@ -347,6 +468,19 @@ export default function MessagesPage() {
                 ? r.avatar_url.trim()
                 : null;
 
+            const lastLoginAt =
+              parseTimestampMs(r.last_seen_at) ||
+              parseTimestampMs(r.last_sign_in_at) ||
+              parseTimestampMs(r.last_active_at) ||
+              parseTimestampMs(r.updated_at) ||
+              0;
+
+            const explicitlyOnline = Boolean(
+              r.is_online ?? r.online ?? false
+            );
+            const recentlyActive =
+              lastLoginAt > 0 && baseNow - lastLoginAt <= ONLINE_WINDOW_MS;
+
             return {
               userId: uid,
               name: isPrivate ? "Private Account" : realName,
@@ -358,15 +492,17 @@ export default function MessagesPage() {
               avatarUrl: isPrivate ? null : rawAvatar,
               isPrivate,
               messagePrivacy: parsePrivacyMode(r.message_privacy),
-              isOnline: idx % 2 === 0,
-              lastActiveAt: baseNow - (idx + 1) * 6 * 60000,
+              isOnline: explicitlyOnline || recentlyActive,
+              lastLoginAt,
+              lastMessageAt: 0,
               unreadCount: 0,
+              messageCount: 0,
               starred: false,
               blocked: false,
               restricted: false,
               allowsDistance: !isPrivate,
               coords: null,
-              previewText: "New chat or conversation",
+              previewText: "Start Conversation",
             };
           })
           .filter((u) => Boolean(u.userId) && u.userId !== authedId);
@@ -390,7 +526,8 @@ export default function MessagesPage() {
               normalizeMessageRow(
                 row as Record<string, unknown>,
                 authedId,
-                `db-msg-${i}`
+                `db-msg-${i}`,
+                readMap
               )
             )
             .filter(
@@ -411,10 +548,22 @@ export default function MessagesPage() {
                   (m.senderId === authedId && m.recipientId === t.userId) ||
                   (m.senderId === t.userId && m.recipientId === authedId)
               );
+              const unreadIncoming = threadMsgs.filter(
+                (m) => m.sender === "them" && !m.isReadByMe
+              );
               const latest = threadMsgs[threadMsgs.length - 1];
-              return latest
-                ? { ...t, previewText: buildPreviewFromMessage(latest) }
-                : t;
+              const latestTs = latest
+                ? latest.createdAtMs || baseNow - threadMsgs.length * 1000
+                : 0;
+              return {
+                ...t,
+                messageCount: threadMsgs.length,
+                unreadCount: unreadIncoming.length,
+                lastMessageAt: latestTs,
+                previewText: latest
+                  ? buildPreviewFromMessage(latest)
+                  : "Start Conversation",
+              };
             })
           );
         }
@@ -446,10 +595,12 @@ export default function MessagesPage() {
         },
         async (payload) => {
           const row = payload.new as Record<string, unknown>;
+          const readMap = loadReadMap(currentUserId);
           const normalized = normalizeMessageRow(
             row,
             currentUserId,
-            `rt-${Date.now()}`
+            `rt-${Date.now()}`,
+            readMap
           );
 
           if (
@@ -460,18 +611,29 @@ export default function MessagesPage() {
             return;
           }
 
+          const isCurrentlyOpen =
+            chatOpen && activeUserId === normalized.senderId;
+
           const signedUrl = normalized.storagePath
             ? await createSignedUrlForPath(normalized.storagePath)
             : null;
+          const createdMs = normalized.createdAtMs || Date.now();
           const hydrated: PersistedChatMessage = {
             ...normalized,
             mediaUrl: signedUrl,
+            isReadByMe: isCurrentlyOpen ? true : normalized.isReadByMe,
           };
 
-          const createdRaw = String(row.created_at || "");
-          const createdMs = createdRaw
-            ? new Date(createdRaw).getTime()
-            : Date.now();
+          if (isCurrentlyOpen) {
+            const nextMap = {
+              ...readMap,
+              [normalized.senderId]: Math.max(
+                readMap[normalized.senderId] || 0,
+                createdMs
+              ),
+            };
+            saveReadMap(currentUserId, nextMap);
+          }
 
           setMessages((prev) => {
             if (prev.some((m) => m.id === hydrated.id)) return prev;
@@ -481,12 +643,12 @@ export default function MessagesPage() {
           setThreads((prev) =>
             prev.map((t) => {
               if (t.userId !== hydrated.senderId) return t;
-              const isCurrentlyOpen =
-                chatOpen && activeUserId === hydrated.senderId;
               return {
                 ...t,
                 isOnline: true,
-                lastActiveAt: createdMs,
+                lastLoginAt: Math.max(t.lastLoginAt, createdMs),
+                lastMessageAt: createdMs,
+                messageCount: t.messageCount + 1,
                 previewText: buildPreviewFromMessage(hydrated),
                 unreadCount: isCurrentlyOpen ? 0 : t.unreadCount + 1,
               };
@@ -531,6 +693,7 @@ export default function MessagesPage() {
                   storagePath: null,
                   mapUrl: undefined,
                   staticMapUrl: null,
+                  isReadByMe: true,
                   deletedForEveryone: true,
                 };
               }
@@ -565,29 +728,49 @@ export default function MessagesPage() {
     };
   }, [supabase, currentUserId, activeUserId, chatOpen, createSignedUrlForPath]);
 
+  const enrichedThreads = useMemo(() => {
+    return threads.map((t) => ({
+      ...t,
+      isOnline: t.isOnline || onlineUserIds.has(t.userId),
+    }));
+  }, [threads, onlineUserIds]);
+
   const activeThread = useMemo(
-    () => threads.find((t) => t.userId === activeUserId) || null,
-    [threads, activeUserId]
+    () => enrichedThreads.find((t) => t.userId === activeUserId) || null,
+    [enrichedThreads, activeUserId]
   );
+
+  const sortedThreads = useMemo(() => {
+    return [...enrichedThreads].sort((a, b) => {
+      const aHasMsg = a.messageCount > 0 ? 1 : 0;
+      const bHasMsg = b.messageCount > 0 ? 1 : 0;
+      if (aHasMsg !== bHasMsg) return bHasMsg - aHasMsg;
+      if (a.lastMessageAt !== b.lastMessageAt) {
+        return b.lastMessageAt - a.lastMessageAt;
+      }
+      return b.lastLoginAt - a.lastLoginAt;
+    });
+  }, [enrichedThreads]);
 
   const visibleThreads = useMemo(() => {
     if (filterMode === "unread") {
-      return threads.filter((t) => t.unreadCount > 0);
+      return sortedThreads.filter((t) => t.unreadCount > 0);
     }
     if (filterMode === "starred") {
-      return threads.filter((t) => t.starred);
+      return sortedThreads.filter((t) => t.starred && t.messageCount > 0);
     }
-    return threads;
-  }, [threads, filterMode]);
+    return sortedThreads;
+  }, [sortedThreads, filterMode]);
 
   const totalUnread = useMemo(
-    () => threads.reduce((sum, t) => sum + t.unreadCount, 0),
-    [threads]
+    () => enrichedThreads.reduce((sum, t) => sum + t.unreadCount, 0),
+    [enrichedThreads]
   );
 
-  const starredCount = useMemo(
-    () => threads.filter((t) => t.starred).length,
-    [threads]
+  const favoriteMessageSendersCount = useMemo(
+    () =>
+      enrichedThreads.filter((t) => t.starred && t.messageCount > 0).length,
+    [enrichedThreads]
   );
 
   const threadMessages = useMemo(() => {
@@ -602,21 +785,10 @@ export default function MessagesPage() {
     );
   }, [messages, activeThread, currentUserId]);
 
-  // Start at the last (latest) message when visiting or receiving new messages in an open chat
   useEffect(() => {
     if (!chatOpen || !activeThread) return;
     bottomOfMessagesRef.current?.scrollIntoView({ behavior: "auto" });
   }, [chatOpen, activeThread, threadMessages.length]);
-
-  const receivedStatusText = useMemo(() => {
-    if (!activeThread) return "Received";
-    const incomingFromThem = threadMessages.filter((m) => m.sender === "them");
-    if (incomingFromThem.length > 0) {
-      const last = incomingFromThem[incomingFromThem.length - 1];
-      return `Received · ${last.timeLabel}`;
-    }
-    return activeThread.isOnline ? "Received" : "Delivered";
-  }, [activeThread, threadMessages]);
 
   const blockedReason = useMemo(() => {
     if (!currentUserId) {
@@ -643,23 +815,64 @@ export default function MessagesPage() {
     return null;
   }, [currentUserId, activeThread, connectedUserIds]);
 
-  function openPersonChat(userId: string) {
-    setActiveUserId(userId);
-    setChatOpen(true);
-    setChatSettingsOpen(false);
-    setSelectedMsgId(null);
-    setEditingMsgId(null);
-    setChatNotice(null);
-    setThreads((prev) =>
-      prev.map((t) => (t.userId === userId ? { ...t, unreadCount: 0 } : t))
-    );
-  }
+  const markThreadAsRead = useCallback(
+    (userId: string) => {
+      const readAt = Date.now();
+      const currentMap = loadReadMap(currentUserId);
+      const nextMap = {
+        ...currentMap,
+        [userId]: Math.max(currentMap[userId] || 0, readAt),
+      };
+      saveReadMap(currentUserId, nextMap);
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.sender === "them" && m.senderId === userId
+            ? { ...m, isReadByMe: true }
+            : m
+        )
+      );
+
+      setThreads((prev) =>
+        prev.map((t) => (t.userId === userId ? { ...t, unreadCount: 0 } : t))
+      );
+
+      if (currentUserId) {
+        void supabase
+          .from("messages")
+          .update({ read_at: new Date(readAt).toISOString(), is_read: true })
+          .eq("sender_id", userId)
+          .eq("recipient_id", currentUserId);
+      }
+    },
+    [currentUserId, supabase]
+  );
+
+  const openPersonChat = useCallback(
+    (userId: string) => {
+      setActiveUserId(userId);
+      setChatOpen(true);
+      setChatSettingsOpen(false);
+      setSelectedMsgId(null);
+      setEditingMsgId(null);
+      setChatNotice(null);
+      markThreadAsRead(userId);
+    },
+    [markThreadAsRead]
+  );
 
   function toggleStar(userId: string) {
     setThreads((prev) =>
-      prev.map((t) =>
-        t.userId === userId ? { ...t, starred: !t.starred } : t
-      )
+      prev.map((t) => {
+        if (t.userId !== userId) return t;
+        const nextStarred = !t.starred;
+        setChatNotice(
+          nextStarred
+            ? `Marked ${t.name} as a favorite.`
+            : `Removed ${t.name} from favorites.`
+        );
+        return { ...t, starred: nextStarred };
+      })
     );
   }
 
@@ -784,6 +997,8 @@ export default function MessagesPage() {
       mapUrl: draft.mapUrl,
       staticMapUrl: draft.staticMapUrl,
       timeLabel,
+      createdAtMs: sentAt,
+      isReadByMe: true,
     };
 
     setMessages((prev) => [...prev, newMsg]);
@@ -792,7 +1007,10 @@ export default function MessagesPage() {
         t.userId === activeThread.userId
           ? {
               ...t,
-              lastActiveAt: sentAt,
+              lastLoginAt: Math.max(t.lastLoginAt, sentAt),
+              lastMessageAt: sentAt,
+              messageCount: t.messageCount + 1,
+              unreadCount: 0,
               previewText: buildPreviewFromMessage(newMsg),
             }
           : t
@@ -869,6 +1087,27 @@ export default function MessagesPage() {
       const targetMsg = messages.find((m) => m.id === target.id);
       setMessages((prev) => prev.filter((m) => m.id !== target.id));
 
+      if (targetMsg) {
+        const peerId =
+          targetMsg.sender === "me"
+            ? targetMsg.recipientId
+            : targetMsg.senderId;
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.userId === peerId
+              ? {
+                  ...t,
+                  messageCount: Math.max(0, t.messageCount - 1),
+                  unreadCount:
+                    targetMsg.sender === "them" && !targetMsg.isReadByMe
+                      ? Math.max(0, t.unreadCount - 1)
+                      : t.unreadCount,
+                }
+              : t
+          )
+        );
+      }
+
       if (targetMsg?.storagePath) {
         await supabase.storage
           .from(STORAGE_BUCKET)
@@ -895,6 +1134,7 @@ export default function MessagesPage() {
                 storagePath: null,
                 mapUrl: undefined,
                 staticMapUrl: null,
+                isReadByMe: true,
                 deletedForEveryone: true,
               }
             : m
@@ -960,7 +1200,13 @@ export default function MessagesPage() {
       setThreads((prev) =>
         prev.map((t) =>
           t.userId === peerId
-            ? { ...t, previewText: "New chat or conversation" }
+            ? {
+                ...t,
+                messageCount: 0,
+                unreadCount: 0,
+                lastMessageAt: 0,
+                previewText: "Start Conversation",
+              }
             : t
         )
       );
@@ -1042,8 +1288,8 @@ export default function MessagesPage() {
 
   const newChatMatches = useMemo(() => {
     const q = newMsgQuery.trim().toLowerCase().replace(/^@+/, "");
-    if (!q) return threads;
-    return threads.filter((t) => {
+    if (!q) return sortedThreads;
+    return sortedThreads.filter((t) => {
       const nameParts = t.name.toLowerCase().split(/\s+/);
       return (
         nameParts.some((part) => part.startsWith(q)) ||
@@ -1051,7 +1297,7 @@ export default function MessagesPage() {
         t.handle.toLowerCase().includes(q)
       );
     });
-  }, [threads, newMsgQuery]);
+  }, [sortedThreads, newMsgQuery]);
 
   const selectedMessage = useMemo(
     () => messages.find((m) => m.id === selectedMsgId) || null,
@@ -1072,7 +1318,7 @@ export default function MessagesPage() {
   return (
     <main className="min-h-screen bg-[#050914] text-white">
       {!chatOpen ? (
-        /* VIEW 1: PEOPLE LIST (Picture 1) */
+        /* VIEW 1: PEOPLE LIST */
         <div className="mx-auto max-w-2xl pb-24">
           <div className="sticky top-0 z-20 bg-[#050914]/95 backdrop-blur-md">
             <div className="flex items-center justify-between px-4 py-3">
@@ -1114,7 +1360,7 @@ export default function MessagesPage() {
                     : "border border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
                 }`}
               >
-                All Messages ({totalUnread})
+                All Messages{totalUnread >= 1 ? ` (${totalUnread})` : ""}
               </button>
               <button
                 type="button"
@@ -1125,7 +1371,7 @@ export default function MessagesPage() {
                     : "border border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
                 }`}
               >
-                Unread Messages ({totalUnread})
+                Unread Messages{totalUnread >= 1 ? ` (${totalUnread})` : ""}
               </button>
               <button
                 type="button"
@@ -1136,11 +1382,13 @@ export default function MessagesPage() {
                     : "border border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
                 }`}
               >
-                Favorite ({starredCount})
+                Favorite
+                {favoriteMessageSendersCount >= 1
+                  ? ` (${favoriteMessageSendersCount})`
+                  : ""}
               </button>
             </div>
 
-            {/* Single Line Separating Filters From People */}
             <div className="border-b border-slate-800" />
           </div>
 
@@ -1148,7 +1396,7 @@ export default function MessagesPage() {
             <section className="space-y-3 border-b border-slate-800 bg-[#0b1628] px-4 py-3.5">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-black text-white">
-                  New chat or conversation
+                  Start Conversation
                 </h2>
                 <button
                   type="button"
@@ -1225,11 +1473,7 @@ export default function MessagesPage() {
               </div>
             ) : (
               visibleThreads.map((person) => {
-                const presenceLabel = formatRealtimePresence(
-                  person.isOnline,
-                  person.lastActiveAt,
-                  nowMs
-                );
+                const hasUnread = person.unreadCount >= 1;
 
                 return (
                   <div
@@ -1255,55 +1499,48 @@ export default function MessagesPage() {
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="truncate text-xs font-black text-white">
-                            {person.name}
-                          </p>
-                          <span className="shrink-0 text-[10px] text-[#94a3b8]">
-                            {presenceLabel}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 truncate text-[11px] text-[#94a3b8]">
+                        <p className="truncate text-xs font-black text-white">
+                          {person.name}
+                        </p>
+                        <p
+                          className={`mt-0.5 truncate text-[11px] ${
+                            hasUnread
+                              ? "font-bold text-white"
+                              : "font-normal text-[#94a3b8]"
+                          }`}
+                        >
                           {person.previewText}
                         </p>
                       </div>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => toggleStar(person.userId)}
-                      aria-label={`Favorite ${person.name}`}
-                      className={`text-sm transition ${
-                        person.starred
-                          ? "text-amber-300"
-                          : "text-slate-600 hover:text-amber-200"
-                      }`}
-                    >
-                      ★
-                    </button>
+                    {hasUnread && (
+                      <span className="min-w-6 shrink-0 rounded-full bg-[#06b6d4] px-2 py-0.5 text-center text-[10px] font-black text-[#050914]">
+                        {person.unreadCount}
+                      </span>
+                    )}
                   </div>
                 );
               })
             )}
           </div>
 
-          {/* Fixed Bottom-Left Plus Button */}
           <button
             type="button"
             onClick={() => setNewMsgOpen((prev) => !prev)}
-            aria-label="New chat or conversation"
-            title="New chat or conversation"
-            className="fixed bottom-5 left-5 z-30 flex h-12 w-12 items-center justify-center rounded-full bg-[#06b6d4] text-2xl font-black text-[#050914] shadow-lg transition hover:bg-[#67e8f9]"
+            aria-label="Start Conversation"
+            title="Start Conversation"
+            className="fixed bottom-5 right-5 z-30 flex h-12 w-12 items-center justify-center rounded-full bg-[#06b6d4] text-2xl font-black text-[#050914] shadow-lg transition hover:bg-[#67e8f9]"
           >
             +
           </button>
         </div>
       ) : (
-        /* VIEW 2: OPEN CHAT THREAD WITH STICKY TOP BAR & PINNED COMPOSER */
+        /* VIEW 2: OPEN CHAT THREAD */
         <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
-          {/* Sticky Top Bar: < [Person Name] on Left, Chat Settings Gear on Right, Short Line Below */}
+          {/* Top bar: leave ONLY the back button < */}
           <div className="sticky top-0 z-20 shrink-0 bg-[#050914]/95 backdrop-blur-md">
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <div className="flex items-center px-4 py-3">
               <button
                 type="button"
                 onClick={() => {
@@ -1312,40 +1549,18 @@ export default function MessagesPage() {
                   setSelectedMsgId(null);
                   setEditingMsgId(null);
                 }}
-                className="flex min-w-0 items-center gap-2 rounded-full border border-slate-700 bg-[#0b1628] px-3.5 py-1.5 text-xs font-black text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+                aria-label="Back to messages"
+                className="flex h-9 items-center gap-2 rounded-full border border-slate-700 bg-[#0b1628] px-3.5 text-xs font-black text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
               >
                 <span>&lt;</span>
                 <span className="truncate">
-                  {activeThread?.name || "People"}
+                  {activeThread?.name || "Messages"}
                 </span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => setChatSettingsOpen((prev) => !prev)}
-                title="Chat Settings"
-                aria-label="Open Chat Settings"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  className="h-4 w-4"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-                </svg>
-              </button>
             </div>
-
-            {/* Small Divider Line Under Top Chat Header */}
-            <div className="mx-auto w-40 border-b border-slate-800" />
+            <div className="border-b border-slate-800" />
           </div>
 
-          {/* Chat-Specific Settings Dropdown for This Conversation */}
           {chatSettingsOpen && activeThread && (
             <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
               <div className="flex items-center justify-between pb-1">
@@ -1427,17 +1642,15 @@ export default function MessagesPage() {
             </div>
           )}
 
-          {/* Scrollable Messages Area */}
           <section className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
             {!activeThread ? (
               <p className="py-12 text-center text-xs text-[#94a3b8]">
-                Tap &lt; People to pick someone to chat with.
+                Tap &lt; Messages to pick someone to chat with.
               </p>
             ) : threadMessages.length === 0 ? (
               <p className="py-12 text-center text-xs text-[#94a3b8]">
-                New chat or conversation with {activeThread.name}. Send a
-                message, file (up to 50 MB), voice note (up to 59s), or
-                location below.
+                Start Conversation with {activeThread.name}. Send a message,
+                file (up to 50 MB), voice note (up to 59s), or location below.
               </p>
             ) : (
               threadMessages.map((msg) => {
@@ -1609,7 +1822,6 @@ export default function MessagesPage() {
                       </div>
                     </div>
 
-                    {/* Long-Press Action Menu for This Message */}
                     {isSelected && !msg.deletedForEveryone && (
                       <div className="mt-1.5 flex flex-wrap gap-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-2 text-[11px] shadow-xl">
                         <button
@@ -1688,7 +1900,6 @@ export default function MessagesPage() {
             <div ref={bottomOfMessagesRef} />
           </section>
 
-          {/* Pinned Bottom Recipient Bar + Composer */}
           <div className="shrink-0 border-t border-slate-800/80 bg-[#050914] px-4 py-2.5">
             <MediaCallComposer
               recipientName={activeThread?.name || "User"}
@@ -1698,15 +1909,25 @@ export default function MessagesPage() {
               recipientAllowsDistance={Boolean(activeThread?.allowsDistance)}
               presenceText={
                 activeThread
-                  ? formatRealtimePresence(
+                  ? formatLoginPresence(
                       activeThread.isOnline,
-                      activeThread.lastActiveAt,
+                      activeThread.lastLoginAt,
                       nowMs
                     )
-                  : "Offline"
+                  : "Recently active"
               }
               isOnline={Boolean(activeThread?.isOnline)}
-              receivedStatusText={receivedStatusText}
+              starred={Boolean(activeThread?.starred)}
+              onToggleStar={
+                activeThread
+                  ? () => toggleStar(activeThread.userId)
+                  : undefined
+              }
+              onToggleSettings={
+                activeThread
+                  ? () => setChatSettingsOpen((prev) => !prev)
+                  : undefined
+              }
               disabled={!activeThread}
               uploading={uploadingMedia}
               blockedReason={blockedReason}

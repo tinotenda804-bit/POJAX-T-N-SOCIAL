@@ -33,7 +33,9 @@ type MediaCallComposerProps = {
   recipientAllowsDistance: boolean;
   presenceText: string;
   isOnline: boolean;
-  receivedStatusText?: string;
+  starred?: boolean;
+  onToggleStar?: () => void;
+  onToggleSettings?: () => void;
   disabled?: boolean;
   uploading?: boolean;
   blockedReason?: string | null;
@@ -98,7 +100,9 @@ export default function MediaCallComposer({
   recipientAllowsDistance,
   presenceText,
   isOnline,
-  receivedStatusText = "Received",
+  starred = false,
+  onToggleStar,
+  onToggleSettings,
   disabled = false,
   uploading = false,
   blockedReason = null,
@@ -452,28 +456,7 @@ export default function MediaCallComposer({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <span
-            title={receivedStatusText}
-            className="inline-flex items-center gap-1 rounded-full border border-slate-700/80 bg-[#050914] px-2.5 py-1 text-[11px] font-bold text-[#67e8f9]"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              className="h-3.5 w-3.5"
-              aria-hidden="true"
-            >
-              <path
-                d="M20 6 9 17l-5-5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>{receivedStatusText}</span>
-          </span>
-
+        <div className="flex items-center gap-2">
           {callMode === "none" ? (
             <>
               <button
@@ -519,6 +502,48 @@ export default function MediaCallComposer({
               className="rounded-full border border-[#06b6d4] bg-[#050914] px-3.5 py-1.5 text-xs font-black text-[#67e8f9] hover:bg-[#06b6d4] hover:text-[#050914]"
             >
               End {callMode === "video" ? "Video" : "Voice"} Call
+            </button>
+          )}
+
+          {onToggleStar && (
+            <button
+              type="button"
+              onClick={onToggleStar}
+              title={starred ? "Remove from Favorite" : "Mark as Favorite"}
+              aria-label={
+                starred
+                  ? `Remove ${recipientName} from Favorite`
+                  : `Mark ${recipientName} as Favorite`
+              }
+              className={`flex h-9 w-9 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-sm transition hover:border-[#06b6d4] ${
+                starred
+                  ? "text-amber-300"
+                  : "text-slate-400 hover:text-amber-200"
+              }`}
+            >
+              ★
+            </button>
+          )}
+
+          {onToggleSettings && (
+            <button
+              type="button"
+              onClick={onToggleSettings}
+              title="Chat Settings"
+              aria-label="Open Chat Settings"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                className="h-4 w-4"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+              </svg>
             </button>
           )}
         </div>
