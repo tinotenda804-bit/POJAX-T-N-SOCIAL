@@ -134,7 +134,9 @@ function isAudioMedia(msg: PersistedChatMessage): boolean {
 
 function isImageMedia(msg: PersistedChatMessage): boolean {
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
-  return /\.(jpg|jpeg|png|webp|gif)$/.test(name);
+  return (
+    msg.fileKind === "Image / Video" && !/\.(mp4|mov|webm)$/.test(name)
+  ) || /\.(jpg|jpeg|png|webp|gif)$/.test(name);
 }
 
 function isVideoMedia(msg: PersistedChatMessage): boolean {
