@@ -18,6 +18,7 @@ type NotificationRow = {
 type DashboardHeaderProps = {
   user: DashboardUserProfile;
   unreadNotifications: number;
+  unreadMessages?: number;
   signingOut: boolean;
   onSignOut: (mode: "switch_account" | "remove_device") => void;
   onOpenLiveStudio: () => void;
@@ -30,6 +31,7 @@ type DashboardHeaderProps = {
 export default function DashboardHeader({
   user,
   unreadNotifications,
+  unreadMessages = 0,
   signingOut,
   onSignOut,
   onOpenLiveStudio,
@@ -184,6 +186,8 @@ export default function DashboardHeader({
     );
   }
 
+  const hasUnreadMessages = (unreadMessages ?? 0) > 0;
+
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#050914]/95 backdrop-blur-xl">
@@ -195,8 +199,8 @@ export default function DashboardHeader({
             className="flex shrink-0 items-center gap-2.5"
           >
             <Logo size={32} showText={false} />
-            <span className="text-base font-black tracking-wider text-white">
-              PojaX <span className="text-cyan-400">T-N</span>
+            <span className="text-base font-normal tracking-wider text-white">
+              PojaX <span className="font-normal text-cyan-400">T-N</span>
             </span>
           </Link>
 
@@ -372,9 +376,25 @@ export default function DashboardHeader({
             <Link
               href="/messages"
               draggable={false}
-              className="flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-700/80 bg-[#050914] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-cyan-400 hover:text-cyan-300"
+              onClick={() => {
+                if (user?.id) {
+                  try {
+                    window.localStorage.setItem(
+                      `pojax-last-opened-messages-${user.id}`,
+                      String(Date.now())
+                    );
+                  } catch {
+                    // Ignore storage errors
+                  }
+                }
+              }}
+              className={`flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                hasUnreadMessages
+                  ? "scale-105 bg-cyan-500 font-black text-[#050914] shadow-md shadow-cyan-500/30"
+                  : "border border-slate-700/80 bg-[#050914] font-semibold text-slate-200 hover:border-cyan-400 hover:text-cyan-300"
+              }`}
             >
-              Messages
+              {hasUnreadMessages ? `Messages ${unreadMessages}` : "Messages"}
             </Link>
 
             <Link

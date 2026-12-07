@@ -13,6 +13,7 @@ import type {
 type DashboardShellProps = {
   user: DashboardUserProfile;
   unreadNotifications: number;
+  unreadMessages?: number;
   suggestedMembers: SuggestedMemberItem[];
   suggestedGroups: SuggestedGroupItem[];
   signingOut: boolean;
@@ -30,6 +31,7 @@ type DashboardShellProps = {
 export default function DashboardShell({
   user,
   unreadNotifications,
+  unreadMessages = 0,
   suggestedMembers,
   suggestedGroups,
   signingOut,
@@ -43,6 +45,7 @@ export default function DashboardShell({
       <DashboardHeader
         user={user}
         unreadNotifications={unreadNotifications}
+        unreadMessages={unreadMessages}
         signingOut={signingOut}
         onSignOut={onSignOut}
         onOpenLiveStudio={onOpenLiveStudio}

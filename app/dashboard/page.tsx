@@ -20,6 +20,51 @@ import type {
 } from "@/lib/dashboard/dashboard-types";
 import { createClient } from "@/lib/supabase";
 
+function getReadStorageKey(userId: string): string {
+  return `pojax-read-timestamps-${userId}`;
+}
+
+function getLastOpenedMessagesKey(userId: string): string {
+  return `pojax-last-opened-messages-${userId}`;
+}
+
+function loadReadMap(userId: string | null): Record<string, number> {
+  if (!userId || typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(getReadStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const map: Record<string, number> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      const ts = typeof val === "number" && Number.isFinite(val) ? val : 0;
+      if (ts > 0) map[key] = ts;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function loadLastOpenedMessagesMs(userId: string | null): number {
+  if (!userId || typeof window === "undefined") return 0;
+  try {
+    const raw = window.localStorage.getItem(getLastOpenedMessagesKey(userId));
+    const ts = raw ? Number(raw) : 0;
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = new Date(raw).getTime();
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
 export default function DashboardPage() {
   const router = useRouter();
 
@@ -27,6 +72,7 @@ export default function DashboardPage() {
   const [signingOut, setSigningOut] = useState(false);
   const [user, setUser] = useState<DashboardUserProfile | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [unreadMessages, setUnreadMessages] = useState(0);
   const [suggestedMembers, setSuggestedMembers] = useState<
     SuggestedMemberItem[]
   >([]);
@@ -50,6 +96,42 @@ export default function DashboardPage() {
     const supabase = createClient();
     let active = true;
 
+    async function computeUnreadMessages(authedId: string) {
+      const readMap = loadReadMap(authedId);
+      const lastOpenedMs = loadLastOpenedMessagesMs(authedId);
+
+      const { data: rows, error } = await supabase
+        .from("messages")
+        .select("id, sender_id, recipient_id, is_read, read_at, created_at")
+        .eq("recipient_id", authedId)
+        .limit(200);
+
+      if (!active || error || !Array.isArray(rows)) return;
+
+      let count = 0;
+      for (const item of rows) {
+        const row = item as Record<string, unknown>;
+        const senderId = String(row.sender_id || "");
+        const dbIsRead =
+          Boolean(row.is_read ?? false) ||
+          parseTimestampMs(row.read_at) > 0;
+        const createdMs = parseTimestampMs(row.created_at);
+        const localReadUntil = readMap[senderId] || 0;
+        const isReadLocally =
+          localReadUntil > 0 && (createdMs === 0 || createdMs <= localReadUntil);
+        const openedAfterMessage =
+          lastOpenedMs > 0 && createdMs > 0 && createdMs <= lastOpenedMs;
+
+        if (!dbIsRead && !isReadLocally && !openedAfterMessage) {
+          count += 1;
+        }
+      }
+
+      if (active) {
+        setUnreadMessages(count);
+      }
+    }
+
     async function loadDashboard() {
       const currentUser = await fetchAuthenticatedDashboardUser();
       if (!active) return;
@@ -72,10 +154,20 @@ export default function DashboardPage() {
       setUnreadNotifications(unreadCount);
       setSuggestedMembers(members);
       setSuggestedGroups(groups);
+      await computeUnreadMessages(currentUser.id);
+      if (!active) return;
       setLoading(false);
     }
 
     loadDashboard();
+
+    const handleStorageOrFocus = () => {
+      if (active && user?.id) {
+        void computeUnreadMessages(user.id);
+      }
+    };
+    window.addEventListener("storage", handleStorageOrFocus);
+    window.addEventListener("focus", handleStorageOrFocus);
 
     const {
       data: { subscription },
@@ -87,9 +179,70 @@ export default function DashboardPage() {
 
     return () => {
       active = false;
+      window.removeEventListener("storage", handleStorageOrFocus);
+      window.removeEventListener("focus", handleStorageOrFocus);
       subscription.unsubscribe();
     };
-  }, [router]);
+  }, [router, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const supabase = createClient();
+
+    const channel = supabase
+      .channel(`pojax-dashboard-msg-badge-${user.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "messages",
+          filter: `recipient_id=eq.${user.id}`,
+        },
+        (payload) => {
+          const row = payload.new as Record<string, unknown>;
+          const dbIsRead =
+            Boolean(row.is_read ?? false) ||
+            parseTimestampMs(row.read_at) > 0;
+          const createdMs = parseTimestampMs(row.created_at);
+          const lastOpenedMs = loadLastOpenedMessagesMs(user.id);
+          const openedAfterMessage =
+            lastOpenedMs > 0 && createdMs > 0 && createdMs <= lastOpenedMs;
+
+          if (!dbIsRead && !openedAfterMessage) {
+            setUnreadMessages((prev) => prev + 1);
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "messages",
+          filter: `recipient_id=eq.${user.id}`,
+        },
+        (payload) => {
+          const nextRow = payload.new as Record<string, unknown>;
+          const oldRow = payload.old as Record<string, unknown>;
+          const wasRead =
+            Boolean(oldRow.is_read ?? false) ||
+            parseTimestampMs(oldRow.read_at) > 0;
+          const nowRead =
+            Boolean(nextRow.is_read ?? false) ||
+            parseTimestampMs(nextRow.read_at) > 0;
+
+          if (!wasRead && nowRead) {
+            setUnreadMessages((prev) => Math.max(0, prev - 1));
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [user?.id]);
 
   async function handleSignOut(mode: "switch_account" | "remove_device") {
     setSigningOut(true);
@@ -195,6 +348,7 @@ export default function DashboardPage() {
     <DashboardShell
       user={user}
       unreadNotifications={unreadNotifications}
+      unreadMessages={unreadMessages}
       suggestedMembers={suggestedMembers}
       suggestedGroups={suggestedGroups}
       signingOut={signingOut}

@@ -73,8 +73,9 @@ type DeleteTarget =
 const STORAGE_BUCKET = "message-media";
 const SIGNED_URL_TTL_SECONDS = 900;
 const LONG_PRESS_MS = 350;
-const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const ONLINE_WINDOW_MS = 3 * 60 * 1000;
 const DELETE_FOR_EVERYONE_WINDOW_MS = 60 * 60 * 1000;
+const DISAPPEAR_24H_MS = 24 * 60 * 60 * 1000;
 
 const DEFAULT_APPEARANCE: PersonalChatAppearance = {
   bgColor: "#050914",
@@ -82,30 +83,36 @@ const DEFAULT_APPEARANCE: PersonalChatAppearance = {
   textColor: "#ffffff",
 };
 
-const BG_COLOR_OPTIONS = [
-  { label: "Midnight", value: "#050914" },
-  { label: "Slate Navy", value: "#0b1628" },
-  { label: "Deep Teal", value: "#06202a" },
-  { label: "Charcoal", value: "#14171f" },
-  { label: "Plum Dark", value: "#1c1026" },
-  { label: "Forest Dark", value: "#081f18" },
-];
-
-const TEXT_COLOR_OPTIONS = [
-  { label: "Pure White", value: "#ffffff" },
-  { label: "Ice Cyan", value: "#67e8f9" },
-  { label: "Soft Mint", value: "#a7f3d0" },
-  { label: "Warm Gold", value: "#fde68a" },
-  { label: "Soft Rose", value: "#fecdd3" },
-  { label: "Cool Silver", value: "#cbd5e1" },
-];
-
 function getReadStorageKey(userId: string): string {
   return `pojax-read-timestamps-${userId}`;
 }
 
+function getLastOpenedMessagesKey(userId: string): string {
+  return `pojax-last-opened-messages-${userId}`;
+}
+
 function getAppearanceStorageKey(userId: string | null): string {
   return `pojax-personal-chat-appearance-${userId || "guest"}`;
+}
+
+function getActiveStatusStorageKey(userId: string | null): string {
+  return `pojax-active-status-${userId || "guest"}`;
+}
+
+function getBlockedUsersStorageKey(userId: string | null): string {
+  return `pojax-blocked-users-${userId || "guest"}`;
+}
+
+function getDisappearing24hStorageKey(userId: string | null): string {
+  return `pojax-disappearing-24h-${userId || "guest"}`;
+}
+
+function getMessagesPinStorageKey(userId: string | null): string {
+  return `pojax-messages-pin-${userId || "guest"}`;
+}
+
+function getMessagesUnlockedSessionKey(userId: string | null): string {
+  return `pojax-messages-pin-unlocked-${userId || "guest"}`;
 }
 
 function loadAppearance(userId: string | null): PersonalChatAppearance {
@@ -134,16 +141,89 @@ function loadAppearance(userId: string | null): PersonalChatAppearance {
   }
 }
 
-function saveAppearance(
-  userId: string | null,
-  appearance: PersonalChatAppearance
-) {
+function loadActiveStatusEnabled(userId: string | null): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = window.localStorage.getItem(getActiveStatusStorageKey(userId));
+    if (raw === null) return true;
+    return raw === "true";
+  } catch {
+    return true;
+  }
+}
+
+function loadBlockedUserIds(userId: string | null): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(getBlockedUsersStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.map((v) => String(v)).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveBlockedUserIds(userId: string | null, ids: string[]) {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(
-      getAppearanceStorageKey(userId),
-      JSON.stringify(appearance)
+      getBlockedUsersStorageKey(userId),
+      JSON.stringify(Array.from(new Set(ids)))
     );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadDisappearing24hEnabled(userId: string | null): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return (
+      window.localStorage.getItem(getDisappearing24hStorageKey(userId)) ===
+      "true"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedPin(userId: string | null): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(getMessagesPinStorageKey(userId));
+    if (raw && /^\d{6}$/.test(raw)) return raw;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function loadUnlockedForSession(userId: string | null): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return (
+      window.sessionStorage.getItem(getMessagesUnlockedSessionKey(userId)) ===
+      "true"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function saveUnlockedForSession(userId: string | null, unlocked: boolean) {
+  if (typeof window === "undefined") return;
+  try {
+    if (unlocked) {
+      window.sessionStorage.setItem(
+        getMessagesUnlockedSessionKey(userId),
+        "true"
+      );
+    } else {
+      window.sessionStorage.removeItem(getMessagesUnlockedSessionKey(userId));
+    }
   } catch {
     // Ignore storage errors
   }
@@ -327,12 +407,14 @@ function InlineAudioPlayer({
 }
 
 function formatLoginPresence(
+  activeStatusEnabled: boolean,
   isOnline: boolean,
   lastLoginAt: number,
   nowMs: number
 ): string {
-  if (isOnline) return "Active now";
-  if (!nowMs || !lastLoginAt) return "Recently active";
+  if (!activeStatusEnabled) return "Active status off";
+  if (isOnline) return "Online";
+  if (!nowMs || !lastLoginAt) return "Offline";
   const diffMs = Math.max(0, nowMs - lastLoginAt);
   const diffMinutes = Math.floor(diffMs / 60000);
   if (diffMinutes < 1) return "Just now";
@@ -492,7 +574,12 @@ export default function MessagesPage() {
 
   const [appearance, setAppearance] =
     useState<PersonalChatAppearance>(DEFAULT_APPEARANCE);
-  const [personalSettingsOpen, setPersonalSettingsOpen] = useState(false);
+  const [activeStatusEnabled, setActiveStatusEnabled] = useState(true);
+  const [disappearing24hEnabled, setDisappearing24hEnabled] = useState(false);
+  const [savedPin, setSavedPin] = useState<string | null>(null);
+  const [pinUnlocked, setPinUnlocked] = useState(true);
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
 
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -516,13 +603,33 @@ export default function MessagesPage() {
   const longPressTriggeredRef = useRef(false);
   const bottomOfMessagesRef = useRef<HTMLDivElement | null>(null);
 
-  function updatePersonalAppearance(patch: Partial<PersonalChatAppearance>) {
-    setAppearance((prev) => {
-      const next = { ...prev, ...patch };
-      saveAppearance(currentUserId, next);
-      return next;
-    });
-  }
+  const purgeExpired24hMessages = useCallback(
+    async (items: PersistedChatMessage[], authedId: string | null) => {
+      if (!authedId) return items;
+      const cutoff = Date.now() - DISAPPEAR_24H_MS;
+      const expired = items.filter(
+        (m) => m.createdAtMs > 0 && m.createdAtMs < cutoff
+      );
+      if (expired.length === 0) return items;
+
+      const expiredIds = expired.map((m) => m.id);
+      const expiredPaths = expired
+        .map((m) => m.storagePath)
+        .filter((p): p is string => Boolean(p && p.trim()));
+
+      if (expiredPaths.length > 0) {
+        await supabase.storage.from(STORAGE_BUCKET).remove(expiredPaths);
+      }
+
+      const dbIds = expiredIds.filter((id) => !id.startsWith("msg-"));
+      if (dbIds.length > 0) {
+        await supabase.from("messages").delete().in("id", dbIds);
+      }
+
+      return items.filter((m) => !expiredIds.includes(m.id));
+    },
+    [supabase]
+  );
 
   const createSignedUrlForPath = useCallback(
     async (storagePath: string): Promise<string | null> => {
@@ -579,6 +686,28 @@ export default function MessagesPage() {
   }, []);
 
   useEffect(() => {
+    if (!disappearing24hEnabled || !currentUserId) return;
+
+    let cancelled = false;
+    async function runPurge() {
+      const cleaned = await purgeExpired24hMessages(messages, currentUserId);
+      if (!cancelled && cleaned.length !== messages.length) {
+        setMessages(cleaned);
+      }
+    }
+
+    void runPurge();
+    const timer = window.setInterval(() => {
+      void runPurge();
+    }, 60000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [disappearing24hEnabled, currentUserId, messages, purgeExpired24hMessages]);
+
+  useEffect(() => {
     return () => {
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
@@ -587,7 +716,10 @@ export default function MessagesPage() {
   }, []);
 
   useEffect(() => {
-    if (!currentUserId) return;
+    if (!currentUserId || !activeStatusEnabled) {
+      setOnlineUserIds(new Set());
+      return;
+    }
 
     const presenceChannel = supabase.channel("pojax-online-presence", {
       config: { presence: { key: currentUserId } },
@@ -618,6 +750,7 @@ export default function MessagesPage() {
             if (!seenTs) return t;
             return {
               ...t,
+              isOnline: true,
               lastLoginAt: Math.max(t.lastLoginAt, seenTs),
             };
           })
@@ -629,19 +762,58 @@ export default function MessagesPage() {
       .on("presence", { event: "sync" }, syncOnlineUsers)
       .on("presence", { event: "join" }, syncOnlineUsers)
       .on("presence", { event: "leave" }, syncOnlineUsers)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "member_public_profiles",
+        },
+        (payload) => {
+          const row = payload.new as Record<string, unknown>;
+          const uid = String(row.user_id || row.id || "").trim();
+          if (!uid || uid === currentUserId) return;
+          const dbOnline = Boolean(row.is_online ?? row.online ?? false);
+          const seenAt =
+            parseTimestampMs(row.last_seen_at) ||
+            parseTimestampMs(row.last_active_at) ||
+            parseTimestampMs(row.updated_at) ||
+            Date.now();
+          const freshEnough = Date.now() - seenAt <= ONLINE_WINDOW_MS;
+
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.userId === uid
+                ? {
+                    ...t,
+                    isOnline: dbOnline && freshEnough,
+                    lastLoginAt: Math.max(t.lastLoginAt, seenAt),
+                  }
+                : t
+            )
+          );
+        }
+      )
       .subscribe(async (status) => {
         if (status === "SUBSCRIBED") {
           await presenceChannel.track({
             user_id: currentUserId,
             online_at: new Date().toISOString(),
           });
+          await supabase
+            .from("member_public_profiles")
+            .update({
+              is_online: true,
+              last_seen_at: new Date().toISOString(),
+            })
+            .eq("user_id", currentUserId);
         }
       });
 
     return () => {
       void supabase.removeChannel(presenceChannel);
     };
-  }, [supabase, currentUserId]);
+  }, [supabase, currentUserId, activeStatusEnabled]);
 
   useEffect(() => {
     let active = true;
@@ -657,7 +829,34 @@ export default function MessagesPage() {
         if (!active) return;
         const authedId = user?.id ?? null;
         setCurrentUserId(authedId);
+
+        if (authedId && typeof window !== "undefined") {
+          try {
+            window.localStorage.setItem(
+              getLastOpenedMessagesKey(authedId),
+              String(Date.now())
+            );
+          } catch {
+            // Ignore storage errors
+          }
+        }
+
         setAppearance(loadAppearance(authedId));
+        const statusOn = loadActiveStatusEnabled(authedId);
+        setActiveStatusEnabled(statusOn);
+        const disappearOn = loadDisappearing24hEnabled(authedId);
+        setDisappearing24hEnabled(disappearOn);
+        const blockedList = loadBlockedUserIds(authedId);
+        const blockedSet = new Set(blockedList);
+
+        const existingPin = loadSavedPin(authedId);
+        setSavedPin(existingPin);
+        if (existingPin) {
+          setPinUnlocked(loadUnlockedForSession(authedId));
+        } else {
+          setPinUnlocked(true);
+        }
+
         const readMap = loadReadMap(authedId);
 
         if (authedId) {
@@ -682,7 +881,7 @@ export default function MessagesPage() {
         const { data: profileRows, error: profErr } = await supabase
           .from("member_public_profiles")
           .select("*")
-          .limit(60);
+          .limit(100);
 
         if (!active || profErr) {
           setLoadingUsers(false);
@@ -690,60 +889,84 @@ export default function MessagesPage() {
         }
 
         const baseNow = Date.now();
-        const mappedUsers: UserThread[] = (profileRows || [])
-          .map((row) => {
-            const r = row as Record<string, unknown>;
-            const uid = String(r.user_id || r.id || "").trim();
-            const isPrivate = Boolean(r.is_private);
-            const rawUsername = String(r.username || "")
-              .trim()
-              .replace(/^@+/, "");
-            const realName = String(
-              r.full_name || r.display_name || r.name || rawUsername || "User"
-            ).trim();
-            const rawAvatar =
-              typeof r.avatar_url === "string" && r.avatar_url.trim()
-                ? r.avatar_url.trim()
-                : null;
+        const dedupedByUserId = new Map<string, UserThread>();
 
-            const lastLoginAt =
-              parseTimestampMs(r.last_seen_at) ||
-              parseTimestampMs(r.last_sign_in_at) ||
-              parseTimestampMs(r.last_active_at) ||
-              parseTimestampMs(r.updated_at) ||
-              0;
+        for (const row of profileRows || []) {
+          const r = row as Record<string, unknown>;
+          const uid = String(r.user_id || r.id || "").trim();
+          if (!uid || uid === authedId) continue;
 
-            const explicitlyOnline = Boolean(
-              r.is_online ?? r.online ?? false
-            );
-            const recentlyActive =
-              lastLoginAt > 0 && baseNow - lastLoginAt <= ONLINE_WINDOW_MS;
+          const isPrivate = Boolean(r.is_private);
+          const rawUsername = String(r.username || "")
+            .trim()
+            .replace(/^@+/, "");
+          const realName = String(
+            r.full_name || r.display_name || r.name || rawUsername || "User"
+          ).trim();
+          const rawAvatar =
+            typeof r.avatar_url === "string" && r.avatar_url.trim()
+              ? r.avatar_url.trim()
+              : null;
 
-            return {
-              userId: uid,
-              name: isPrivate ? "Private Account" : realName,
-              handle: isPrivate
-                ? "@private"
-                : rawUsername
-                ? `@${rawUsername}`
-                : "@user",
-              avatarUrl: isPrivate ? null : rawAvatar,
-              isPrivate,
-              messagePrivacy: parsePrivacyMode(r.message_privacy),
-              isOnline: explicitlyOnline || recentlyActive,
-              lastLoginAt,
-              lastMessageAt: 0,
-              unreadCount: 0,
-              messageCount: 0,
-              starred: false,
-              blocked: false,
-              restricted: false,
-              allowsDistance: !isPrivate,
-              coords: null,
-              previewText: "Start Conversation",
-            };
-          })
-          .filter((u) => Boolean(u.userId) && u.userId !== authedId);
+          const lastLoginAt =
+            parseTimestampMs(r.last_seen_at) ||
+            parseTimestampMs(r.last_sign_in_at) ||
+            parseTimestampMs(r.last_active_at) ||
+            parseTimestampMs(r.updated_at) ||
+            0;
+
+          const explicitlyOnline = Boolean(
+            r.is_online ?? r.online ?? false
+          );
+          const recentlyActive =
+            lastLoginAt > 0 && baseNow - lastLoginAt <= ONLINE_WINDOW_MS;
+
+          const nextThread: UserThread = {
+            userId: uid,
+            name: isPrivate ? "Private Account" : realName,
+            handle: isPrivate
+              ? "@private"
+              : rawUsername
+              ? `@${rawUsername}`
+              : "@user",
+            avatarUrl: isPrivate ? null : rawAvatar,
+            isPrivate,
+            messagePrivacy: parsePrivacyMode(r.message_privacy),
+            isOnline: statusOn ? explicitlyOnline && recentlyActive : false,
+            lastLoginAt,
+            lastMessageAt: 0,
+            unreadCount: 0,
+            messageCount: 0,
+            starred: false,
+            blocked: blockedSet.has(uid),
+            restricted: false,
+            allowsDistance: !isPrivate,
+            coords: null,
+            previewText: "Start Conversation",
+          };
+
+          const existing = dedupedByUserId.get(uid);
+          if (!existing) {
+            dedupedByUserId.set(uid, nextThread);
+          } else {
+            dedupedByUserId.set(uid, {
+              ...existing,
+              name: existing.name !== "User" ? existing.name : nextThread.name,
+              handle:
+                existing.handle !== "@user"
+                  ? existing.handle
+                  : nextThread.handle,
+              avatarUrl: existing.avatarUrl || nextThread.avatarUrl,
+              isOnline: existing.isOnline || nextThread.isOnline,
+              lastLoginAt: Math.max(
+                existing.lastLoginAt,
+                nextThread.lastLoginAt
+              ),
+            });
+          }
+        }
+
+        const mappedUsers = Array.from(dedupedByUserId.values());
 
         setThreads(mappedUsers);
         if (mappedUsers.length > 0) {
@@ -759,7 +982,7 @@ export default function MessagesPage() {
 
           if (!active || msgErr || !Array.isArray(msgRows)) return;
 
-          const parsed: PersistedChatMessage[] = msgRows
+          let parsed: PersistedChatMessage[] = msgRows
             .map((row, i) =>
               normalizeMessageRow(
                 row as Record<string, unknown>,
@@ -773,6 +996,10 @@ export default function MessagesPage() {
                 Boolean(m.id) &&
                 (m.senderId === authedId || m.recipientId === authedId)
             );
+
+          if (disappearOn) {
+            parsed = await purgeExpired24hMessages(parsed, authedId);
+          }
 
           const withSignedUrls = await attachSignedUrlsToMessages(parsed);
           if (!active) return;
@@ -816,7 +1043,7 @@ export default function MessagesPage() {
     return () => {
       active = false;
     };
-  }, [supabase, attachSignedUrlsToMessages]);
+  }, [supabase, attachSignedUrlsToMessages, purgeExpired24hMessages]);
 
   useEffect(() => {
     if (!currentUserId) return;
@@ -884,7 +1111,7 @@ export default function MessagesPage() {
               if (t.userId !== hydrated.senderId) return t;
               return {
                 ...t,
-                isOnline: true,
+                isOnline: activeStatusEnabled ? true : false,
                 lastLoginAt: Math.max(t.lastLoginAt, createdMs),
                 lastMessageAt: createdMs,
                 messageCount: t.messageCount + 1,
@@ -987,14 +1214,32 @@ export default function MessagesPage() {
     return () => {
       void supabase.removeChannel(channel);
     };
-  }, [supabase, currentUserId, activeUserId, chatOpen, createSignedUrlForPath]);
+  }, [
+    supabase,
+    currentUserId,
+    activeUserId,
+    chatOpen,
+    activeStatusEnabled,
+    createSignedUrlForPath,
+  ]);
 
   const enrichedThreads = useMemo(() => {
-    return threads.map((t) => ({
-      ...t,
-      isOnline: t.isOnline || onlineUserIds.has(t.userId),
-    }));
-  }, [threads, onlineUserIds]);
+    const refTime = nowMs || Date.now();
+    return threads.map((t) => {
+      if (!activeStatusEnabled) {
+        return { ...t, isOnline: false };
+      }
+      const inPresenceChannel = onlineUserIds.has(t.userId);
+      const recentHeartbeat =
+        t.isOnline &&
+        t.lastLoginAt > 0 &&
+        refTime - t.lastLoginAt <= ONLINE_WINDOW_MS;
+      return {
+        ...t,
+        isOnline: inPresenceChannel || recentHeartbeat,
+      };
+    });
+  }, [threads, onlineUserIds, activeStatusEnabled, nowMs]);
 
   const activeThread = useMemo(
     () => enrichedThreads.find((t) => t.userId === activeUserId) || null,
@@ -1059,7 +1304,7 @@ export default function MessagesPage() {
       return "Select a person from the list or use + to start a new chat.";
     }
     if (activeThread.blocked) {
-      return `You blocked ${activeThread.name}. Unblock in chat settings to message.`;
+      return `You blocked ${activeThread.name}. Unblock in Settings to message.`;
     }
     if (activeThread.restricted) {
       return `${activeThread.name} is restricted in this chat.`;
@@ -1608,15 +1853,20 @@ export default function MessagesPage() {
   function handleToggleBlockPeer() {
     if (!activeThread) return;
     const nextBlocked = !activeThread.blocked;
-    setThreads((prev) =>
-      prev.map((t) =>
+    setThreads((prev) => {
+      const updated = prev.map((t) =>
         t.userId === activeThread.userId ? { ...t, blocked: nextBlocked } : t
-      )
-    );
+      );
+      saveBlockedUserIds(
+        currentUserId,
+        updated.filter((t) => t.blocked).map((t) => t.userId)
+      );
+      return updated;
+    });
     setChatSettingsOpen(false);
     setChatNotice(
       nextBlocked
-        ? `Blocked ${activeThread.name} in this chat.`
+        ? `Blocked ${activeThread.name}. Manage blocked people in Settings.`
         : `Unblocked ${activeThread.name}.`
     );
   }
@@ -1643,6 +1893,22 @@ export default function MessagesPage() {
     if (!activeThread) return;
     setChatSettingsOpen(false);
     setChatNotice(`Reported conversation with ${activeThread.name}.`);
+  }
+
+  function handleUnlockWithPin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!savedPin) {
+      setPinUnlocked(true);
+      return;
+    }
+    if (pinInput.trim() === savedPin) {
+      setPinUnlocked(true);
+      setPinError(null);
+      setPinInput("");
+      saveUnlockedForSession(currentUserId, true);
+    } else {
+      setPinError("Incorrect 6-digit PIN.");
+    }
   }
 
   const newChatMatches = useMemo(() => {
@@ -1689,6 +1955,52 @@ export default function MessagesPage() {
       ? "text-base"
       : "text-sm";
 
+  if (savedPin && !pinUnlocked) {
+    return (
+      <main
+        style={{ backgroundColor: appearance.bgColor }}
+        className="flex min-h-screen items-center justify-center px-4 text-white"
+      >
+        <form
+          onSubmit={handleUnlockWithPin}
+          className="w-full max-w-xs space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-5 text-center shadow-2xl"
+        >
+          <h1 className="text-sm font-black text-white">Messages Locked</h1>
+          <p className="text-xs text-[#94a3b8]">
+            Enter your 6-digit messages PIN to open your chats.
+          </p>
+          <input
+            type="password"
+            inputMode="numeric"
+            maxLength={6}
+            value={pinInput}
+            onChange={(e) => {
+              setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6));
+              setPinError(null);
+            }}
+            placeholder="6-digit PIN"
+            className="w-full rounded-xl border border-slate-700 bg-[#050914] px-3 py-2.5 text-center text-sm font-bold tracking-[0.35em] text-white outline-none focus:border-[#06b6d4]"
+          />
+          {pinError && (
+            <p className="text-xs font-semibold text-rose-400">{pinError}</p>
+          )}
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-[#06b6d4] py-2 text-xs font-black text-[#050914] hover:bg-[#67e8f9]"
+          >
+            Unlock Messages
+          </button>
+          <Link
+            href="/dashboard"
+            className="block pt-1 text-xs font-semibold text-[#94a3b8] hover:text-white"
+          >
+            Back to Dashboard
+          </Link>
+        </form>
+      </main>
+    );
+  }
+
   return (
     <main
       style={{ backgroundColor: appearance.bgColor }}
@@ -1710,37 +2022,24 @@ export default function MessagesPage() {
                 <span>Messages</span>
               </Link>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPersonalSettingsOpen((prev) => !prev)}
-                  title="Personal Message Appearance"
-                  aria-label="Personal Message Appearance"
-                  className="flex h-10 items-center gap-1.5 rounded-full border border-slate-700 bg-[#0b1628] px-3.5 text-xs font-bold text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+              <Link
+                href="/settings"
+                title="Settings"
+                aria-label="Settings"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  className="h-4 w-4"
+                  aria-hidden="true"
                 >
-                  <span>⚙</span>
-                  <span>Settings</span>
-                </button>
-
-                <Link
-                  href="/settings"
-                  title="Account Settings"
-                  aria-label="Account Settings"
-                  className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    className="h-4 w-4"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="12" r="3" />
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-                  </svg>
-                </Link>
-              </div>
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                </svg>
+              </Link>
             </div>
 
             <div className="flex flex-wrap gap-2 px-4 pb-3">
@@ -1782,124 +2081,6 @@ export default function MessagesPage() {
               </button>
             </div>
           </div>
-
-          {personalSettingsOpen && (
-            <section className="mx-4 mt-3 space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-4 text-xs shadow-xl">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-black text-white">
-                    Personal Chat Settings
-                  </h2>
-                  <p className="text-[11px] text-[#94a3b8]">
-                    Applies only to your personal page (solid colors only, no
-                    photos).
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPersonalSettingsOpen(false)}
-                  className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[11px] font-bold text-slate-300 hover:text-white"
-                >
-                  Done
-                </button>
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="font-bold text-slate-200">
-                  Personal Background Color
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  {BG_COLOR_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() =>
-                        updatePersonalAppearance({ bgColor: opt.value })
-                      }
-                      className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${
-                        appearance.bgColor === opt.value
-                          ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
-                          : "border-slate-700 bg-[#050914] text-slate-300"
-                      }`}
-                    >
-                      <span
-                        style={{ backgroundColor: opt.value }}
-                        className="h-3.5 w-3.5 rounded-full border border-white/30"
-                      />
-                      <span>{opt.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="font-bold text-slate-200">Message Font Size</p>
-                <div className="flex gap-2">
-                  {(
-                    [
-                      ["sm", "Small"],
-                      ["md", "Medium"],
-                      ["lg", "Large"],
-                    ] as Array<[PersonalChatAppearance["fontSize"], string]>
-                  ).map(([sizeKey, label]) => (
-                    <button
-                      key={sizeKey}
-                      type="button"
-                      onClick={() =>
-                        updatePersonalAppearance({ fontSize: sizeKey })
-                      }
-                      className={`rounded-xl border px-3 py-1.5 text-[11px] font-bold ${
-                        appearance.fontSize === sizeKey
-                          ? "border-[#06b6d4] bg-[#06b6d4] text-[#050914]"
-                          : "border-slate-700 bg-[#050914] text-slate-300"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="font-bold text-slate-200">Message Text Color</p>
-                <div className="flex flex-wrap gap-2">
-                  {TEXT_COLOR_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() =>
-                        updatePersonalAppearance({ textColor: opt.value })
-                      }
-                      className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${
-                        appearance.textColor === opt.value
-                          ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
-                          : "border-slate-700 bg-[#050914] text-slate-300"
-                      }`}
-                    >
-                      <span
-                        style={{ backgroundColor: opt.value }}
-                        className="h-3.5 w-3.5 rounded-full border border-black/30"
-                      />
-                      <span>{opt.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex justify-end pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAppearance(DEFAULT_APPEARANCE);
-                    saveAppearance(currentUserId, DEFAULT_APPEARANCE);
-                  }}
-                  className="rounded-lg border border-slate-700 bg-[#050914] px-3 py-1 text-[11px] font-bold text-slate-300 hover:text-white"
-                >
-                  Reset to Default
-                </button>
-              </div>
-            </section>
-          )}
 
           {newMsgOpen && (
             <section className="space-y-3 border-b border-slate-800 bg-[#0b1628] px-4 py-3.5">
@@ -2000,11 +2181,16 @@ export default function MessagesPage() {
                           avatarUrl={person.avatarUrl}
                           sizeClassName="h-11 w-11"
                         />
-                        <span
-                          className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
-                            person.isOnline ? "bg-emerald-400" : "bg-amber-300"
-                          }`}
-                        />
+                        {activeStatusEnabled && (
+                          <span
+                            title={person.isOnline ? "Online" : "Offline"}
+                            className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
+                              person.isOnline
+                                ? "bg-emerald-400"
+                                : "bg-amber-300"
+                            }`}
+                          />
+                        )}
                       </div>
 
                       <div className="min-w-0 flex-1">
@@ -2054,13 +2240,14 @@ export default function MessagesPage() {
             presenceText={
               activeThread
                 ? formatLoginPresence(
+                    activeStatusEnabled,
                     activeThread.isOnline,
                     activeThread.lastLoginAt,
                     nowMs
                   )
-                : "Recently active"
+                : "Offline"
             }
-            isOnline={Boolean(activeThread?.isOnline)}
+            isOnline={Boolean(activeStatusEnabled && activeThread?.isOnline)}
             starred={Boolean(activeThread?.starred)}
             callMode={callMode}
             cameraOn={cameraOn}
@@ -2069,7 +2256,6 @@ export default function MessagesPage() {
             onBack={() => {
               setChatOpen(false);
               setChatSettingsOpen(false);
-              setPersonalSettingsOpen(false);
               setSelectedMsgId(null);
               setEditingMsgId(null);
               setCallMode("none");
@@ -2104,17 +2290,13 @@ export default function MessagesPage() {
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setChatSettingsOpen(false);
-                  setPersonalSettingsOpen((prev) => !prev);
-                }}
+              <Link
+                href="/settings"
                 className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
               >
-                <span>Personal background, font size &amp; text color</span>
-                <span className="text-[11px] text-[#67e8f9]">Customize</span>
-              </button>
+                <span>Open Message Settings (Text, Background, PIN &amp; Privacy)</span>
+                <span className="text-[11px] text-[#67e8f9]">&gt;</span>
+              </Link>
 
               <button
                 type="button"
@@ -2166,94 +2348,6 @@ export default function MessagesPage() {
                 <span>Delete conversation</span>
                 <span className="text-[11px]">Delete</span>
               </button>
-            </div>
-          )}
-
-          {personalSettingsOpen && (
-            <div className="mx-4 mt-2 shrink-0 space-y-2.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
-              <div className="flex items-center justify-between">
-                <span className="font-black text-white">
-                  Personal Appearance (Only You • Solid Colors)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPersonalSettingsOpen(false)}
-                  className="text-[11px] font-bold text-slate-400 hover:text-white"
-                >
-                  Close
-                </button>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {BG_COLOR_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() =>
-                      updatePersonalAppearance({ bgColor: opt.value })
-                    }
-                    className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
-                      appearance.bgColor === opt.value
-                        ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
-                        : "border-slate-700 bg-[#050914] text-slate-300"
-                    }`}
-                  >
-                    <span
-                      style={{ backgroundColor: opt.value }}
-                      className="h-3 w-3 rounded-full border border-white/30"
-                    />
-                    <span>{opt.label}</span>
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    ["sm", "Small"],
-                    ["md", "Medium"],
-                    ["lg", "Large"],
-                  ] as Array<[PersonalChatAppearance["fontSize"], string]>
-                ).map(([sizeKey, label]) => (
-                  <button
-                    key={sizeKey}
-                    type="button"
-                    onClick={() =>
-                      updatePersonalAppearance({ fontSize: sizeKey })
-                    }
-                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
-                      appearance.fontSize === sizeKey
-                        ? "border-[#06b6d4] bg-[#06b6d4] text-[#050914]"
-                        : "border-slate-700 bg-[#050914] text-slate-300"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {TEXT_COLOR_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() =>
-                      updatePersonalAppearance({ textColor: opt.value })
-                    }
-                    className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
-                      appearance.textColor === opt.value
-                        ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
-                        : "border-slate-700 bg-[#050914] text-slate-300"
-                    }`}
-                  >
-                    <span
-                      style={{ backgroundColor: opt.value }}
-                      className="h-3 w-3 rounded-full border border-black/30"
-                    />
-                    <span>{opt.label}</span>
-                  </button>
-                ))}
-              </div>
             </div>
           )}
 
