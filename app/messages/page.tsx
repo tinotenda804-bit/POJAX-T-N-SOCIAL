@@ -125,6 +125,7 @@ function sanitizeFileName(name: string): string {
 }
 
 function isAudioMedia(msg: PersistedChatMessage): boolean {
+  if (msg.voiceNoteLabel) return false;
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
   return (
     msg.fileKind === "Music / Audio" ||
@@ -133,15 +134,18 @@ function isAudioMedia(msg: PersistedChatMessage): boolean {
 }
 
 function isImageMedia(msg: PersistedChatMessage): boolean {
+  if (msg.voiceNoteLabel || isAudioMedia(msg)) return false;
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
   return (
-    msg.fileKind === "Image / Video" && !/\.(mp4|mov|webm)$/.test(name)
-  ) || /\.(jpg|jpeg|png|webp|gif)$/.test(name);
+    (/\.(jpg|jpeg|png|webp|gif)$/.test(name)) ||
+    (msg.fileKind === "Image / Video" && !/\.(mp4|mov|webm)$/.test(name))
+  );
 }
 
 function isVideoMedia(msg: PersistedChatMessage): boolean {
+  if (msg.voiceNoteLabel || isAudioMedia(msg)) return false;
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
-  return /\.(mp4|mov|webm)$/.test(name) && !msg.voiceNoteLabel;
+  return /\.(mp4|mov|webm)$/.test(name);
 }
 
 function formatAudioDuration(seconds: number): string {
@@ -389,6 +393,10 @@ export default function MessagesPage() {
   const [activeUserId, setActiveUserId] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
   const [messages, setMessages] = useState<PersistedChatMessage[]>([]);
+  const [unlockedMediaIds, setUnlockedMediaIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [unlockingMediaId, setUnlockingMediaId] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [nowMs, setNowMs] = useState<number>(0);
 
@@ -1027,32 +1035,55 @@ export default function MessagesPage() {
     );
   }
 
-  async function handleDownloadMessageMedia(msg: PersistedChatMessage) {
+  async function handleDownloadMessageMedia(
+    msg: PersistedChatMessage,
+    unlockBlur = false
+  ) {
     setSelectedMsgId(null);
-    const url =
-      msg.mediaUrl ||
-      (msg.storagePath ? await createSignedUrlForPath(msg.storagePath) : null);
-    if (!url) return;
+    setUnlockingMediaId(msg.id);
 
-    const fallbackName = msg.fileName || "attachment";
     try {
-      const response = await fetch(url);
-      const blob = await response.blob();
-      const objectUrl = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = fallbackName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1500);
-    } catch {
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = fallbackName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      const url =
+        msg.mediaUrl ||
+        (msg.storagePath ? await createSignedUrlForPath(msg.storagePath) : null);
+      if (!url) return;
+
+      if (msg.storagePath && !msg.mediaUrl) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msg.id ? { ...m, mediaUrl: url } : m))
+        );
+      }
+
+      const fallbackName = msg.fileName || "attachment";
+      try {
+        const response = await fetch(url);
+        const blob = await response.blob();
+        const objectUrl = window.URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = fallbackName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1500);
+      } catch {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = fallbackName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+
+      if (unlockBlur) {
+        setUnlockedMediaIds((prev) => {
+          const next = new Set(prev);
+          next.add(msg.id);
+          return next;
+        });
+      }
+    } finally {
+      setUnlockingMediaId(null);
     }
   }
 
@@ -1280,12 +1311,6 @@ export default function MessagesPage() {
         );
       }
 
-      if (targetMsg?.storagePath) {
-        await supabase.storage
-          .from(STORAGE_BUCKET)
-          .remove([targetMsg.storagePath]);
-      }
-
       if (!target.id.startsWith("msg-")) {
         await supabase.from("messages").delete().eq("id", target.id);
       }
@@ -1324,26 +1349,30 @@ export default function MessagesPage() {
       }
 
       if (!target.id.startsWith("msg-")) {
-        const { error: updateErr } = await supabase
+        const { error: delErr } = await supabase
           .from("messages")
-          .update({
-            body: "",
-            file_name: null,
-            file_size_label: null,
-            file_kind: null,
-            voice_note_seconds: null,
-            storage_path: null,
-            media_url: null,
-            map_url: null,
-            static_map_url: null,
-            deleted_for_everyone: true,
-          })
+          .delete()
           .eq("id", target.id);
 
-        if (updateErr) {
-          await supabase.from("messages").delete().eq("id", target.id);
+        if (delErr) {
+          await supabase
+            .from("messages")
+            .update({
+              body: "",
+              file_name: null,
+              file_size_label: null,
+              file_kind: null,
+              voice_note_seconds: null,
+              storage_path: null,
+              media_url: null,
+              map_url: null,
+              static_map_url: null,
+              deleted_for_everyone: true,
+            })
+            .eq("id", target.id);
         }
       }
+      setChatNotice("Message permanently deleted for everyone.");
       return;
     }
 
@@ -1493,7 +1522,7 @@ export default function MessagesPage() {
   const deleteModalLabel = useMemo(() => {
     if (!pendingDelete) return "Delete this message?";
     if (pendingDelete.kind === "message_everyone") {
-      return "Delete this message for everyone? It will be removed for both you and the other person.";
+      return "Permanently delete this message and file for everyone from POJAX?";
     }
     if (pendingDelete.kind === "conversation") {
       return "Delete this entire conversation?";
@@ -1864,6 +1893,11 @@ export default function MessagesPage() {
                 const audioItem = isAudioMedia(msg);
                 const imageItem = isImageMedia(msg);
                 const videoItem = isVideoMedia(msg);
+                const visualMediaItem = imageItem || videoItem;
+                const isBlurredForReceiver =
+                  !isMe &&
+                  visualMediaItem &&
+                  !unlockedMediaIds.has(msg.id);
                 const hasDownloadableMedia = Boolean(
                   msg.storagePath || msg.mediaUrl
                 );
@@ -1905,22 +1939,7 @@ export default function MessagesPage() {
 
                       {msg.voiceNoteLabel && (
                         <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <p className="font-black">🎤 {msg.voiceNoteLabel}</p>
-                            {hasDownloadableMedia && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleDownloadMessageMedia(msg)
-                                }
-                                title="Download voice note"
-                                aria-label="Download voice note"
-                                className="rounded-lg bg-black/25 px-2 py-0.5 text-[10px] font-black"
-                              >
-                                ↓ Download
-                              </button>
-                            )}
-                          </div>
+                          <p className="font-black">🎙 {msg.voiceNoteLabel}</p>
                           <InlineAudioPlayer
                             src={msg.mediaUrl}
                             onLoadSrc={() => void refreshMessageSignedUrl(msg)}
@@ -1935,11 +1954,11 @@ export default function MessagesPage() {
                             <p className="break-all font-bold">
                               {audioItem ? `🎵 ${fileTitle}` : fileTitle}
                             </p>
-                            {hasDownloadableMedia && (
+                            {hasDownloadableMedia && !visualMediaItem && (
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void handleDownloadMessageMedia(msg)
+                                  void handleDownloadMessageMedia(msg, false)
                                 }
                                 title={`Download ${msg.fileName || "file"}`}
                                 aria-label={`Download ${msg.fileName || "file"}`}
@@ -1960,21 +1979,72 @@ export default function MessagesPage() {
                             />
                           )}
 
-                          {imageItem && msg.mediaUrl && (
-                            <img
-                              src={msg.mediaUrl}
-                              alt={msg.fileName || "Attached image"}
-                              className="max-h-48 w-full rounded-xl object-cover"
-                            />
+                          {imageItem && (
+                            <div className="relative overflow-hidden rounded-xl bg-black/40">
+                              {msg.mediaUrl ? (
+                                <img
+                                  src={msg.mediaUrl}
+                                  alt={msg.fileName || "Attached photo"}
+                                  className={`max-h-52 w-full rounded-xl object-cover transition ${
+                                    isBlurredForReceiver
+                                      ? "scale-105 blur-xl"
+                                      : ""
+                                  }`}
+                                />
+                              ) : (
+                                <div className="flex h-36 w-full items-center justify-center text-[11px] font-bold opacity-80">
+                                  Photo ready to download
+                                </div>
+                              )}
+
+                              {isBlurredForReceiver && (
+                                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/45 p-3 text-center">
+                                  <button
+                                    type="button"
+                                    disabled={unlockingMediaId === msg.id}
+                                    onClick={() =>
+                                      void handleDownloadMessageMedia(msg, true)
+                                    }
+                                    className="rounded-xl bg-[#06b6d4] px-3 py-1.5 text-[11px] font-black text-[#050914] shadow-md hover:bg-[#67e8f9] disabled:opacity-50"
+                                  >
+                                    {unlockingMediaId === msg.id
+                                      ? "Downloading..."
+                                      : "↓ Download & View"}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           )}
 
-                          {videoItem && msg.mediaUrl && (
-                            <video
-                              controls
-                              preload="metadata"
-                              src={msg.mediaUrl}
-                              className="max-h-48 w-full rounded-xl bg-black"
-                            />
+                          {videoItem && (
+                            <div className="relative overflow-hidden rounded-xl bg-black/40">
+                              {msg.mediaUrl && !isBlurredForReceiver ? (
+                                <video
+                                  controls
+                                  preload="metadata"
+                                  src={msg.mediaUrl}
+                                  className="max-h-52 w-full rounded-xl bg-black"
+                                />
+                              ) : (
+                                <div className="flex h-36 w-full flex-col items-center justify-center gap-2 bg-slate-900/90 p-3 text-center">
+                                  <span className="text-xs font-bold blur-[2px]">
+                                    🎬 {fileTitle}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={unlockingMediaId === msg.id}
+                                    onClick={() =>
+                                      void handleDownloadMessageMedia(msg, true)
+                                    }
+                                    className="rounded-xl bg-[#06b6d4] px-3 py-1.5 text-[11px] font-black text-[#050914] shadow-md hover:bg-[#67e8f9] disabled:opacity-50"
+                                  >
+                                    {unlockingMediaId === msg.id
+                                      ? "Downloading..."
+                                      : "↓ Download & Watch"}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
                       )}
@@ -2018,7 +2088,7 @@ export default function MessagesPage() {
                           <span>My location</span>
                         </a>
                       ) : (
-                        !(imageItem || videoItem) &&
+                        !visualMediaItem &&
                         msg.text && (
                           <p className="whitespace-pre-wrap text-sm">
                             {msg.text}
@@ -2034,10 +2104,12 @@ export default function MessagesPage() {
 
                     {isSelected && (
                       <div className="mt-1.5 flex flex-wrap gap-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-2 text-[11px] shadow-xl">
-                        {hasDownloadableMedia && (
+                        {hasDownloadableMedia && !msg.voiceNoteLabel && (
                           <button
                             type="button"
-                            onClick={() => void handleDownloadMessageMedia(msg)}
+                            onClick={() =>
+                              void handleDownloadMessageMedia(msg, true)
+                            }
                             className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-[#67e8f9] hover:bg-slate-900"
                           >
                             Download
@@ -2075,8 +2147,7 @@ export default function MessagesPage() {
                         {isMe &&
                           msg.text &&
                           !msg.mapUrl &&
-                          !imageItem &&
-                          !videoItem && (
+                          !visualMediaItem && (
                             <button
                               type="button"
                               onClick={() => {
