@@ -25,17 +25,220 @@ export type OutgoingMessageDraft = {
   coords?: Coordinates;
 };
 
-type MediaCallComposerProps = {
+export type ChatTopHeaderProps = {
   recipientName: string;
   recipientHandle: string;
   recipientAvatarUrl?: string | null;
-  recipientCoords: Coordinates | null;
-  recipientAllowsDistance: boolean;
   presenceText: string;
   isOnline: boolean;
   starred?: boolean;
+  callMode: "none" | "voice" | "video";
+  cameraOn: boolean;
+  micOn: boolean;
+  disabled?: boolean;
+  onBack: () => void;
+  onStartVoiceCall: () => void;
+  onStartVideoCall: () => void;
+  onEndCall: () => void;
+  onToggleCamera: () => void;
+  onToggleMic: () => void;
   onToggleStar?: () => void;
   onToggleSettings?: () => void;
+};
+
+export function ChatTopBar({
+  recipientName,
+  recipientHandle,
+  recipientAvatarUrl = null,
+  presenceText,
+  isOnline,
+  starred = false,
+  callMode,
+  cameraOn,
+  micOn,
+  disabled = false,
+  onBack,
+  onStartVoiceCall,
+  onStartVideoCall,
+  onEndCall,
+  onToggleCamera,
+  onToggleMic,
+  onToggleStar,
+  onToggleSettings,
+}: ChatTopHeaderProps) {
+  return (
+    <header className="z-20 shrink-0 border-b border-slate-800 bg-[#050914] px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back to messages"
+            title="Back to messages"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-xs font-black text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+          >
+            <span>&lt;</span>
+          </button>
+
+          <div className="relative shrink-0">
+            <AvatarCircle
+              name={recipientName}
+              avatarUrl={recipientAvatarUrl}
+              sizeClassName="h-9 w-9"
+            />
+            <span
+              className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[#050914] ${
+                isOnline ? "bg-emerald-400" : "bg-amber-300"
+              }`}
+            />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-black text-white">
+              {recipientName}
+            </p>
+            <p className="truncate text-[10px] text-[#94a3b8]">
+              {recipientHandle} · {presenceText}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {callMode === "none" ? (
+            <>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onStartVoiceCall}
+                title="Voice Call"
+                aria-label="Start Voice Call"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-[#06b6d4] transition hover:border-[#06b6d4] hover:text-[#67e8f9] disabled:opacity-40"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                >
+                  <path d="M6.62 10.79a15.053 15.053 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.24 1.01l-2.21 2.2Z" />
+                </svg>
+              </button>
+
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onStartVideoCall}
+                title="Video Call"
+                aria-label="Start Video Call"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-[#06b6d4] text-[#050914] transition hover:bg-[#67e8f9] disabled:opacity-40"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  className="h-3.5 w-3.5"
+                  aria-hidden="true"
+                >
+                  <path d="M17 10.5V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.5l4 4v-11l-4 4Z" />
+                </svg>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onEndCall}
+              className="rounded-full border border-[#06b6d4] bg-[#0b1628] px-3 py-1 text-[11px] font-black text-[#67e8f9] hover:bg-[#06b6d4] hover:text-[#050914]"
+            >
+              End
+            </button>
+          )}
+
+          {onToggleStar && (
+            <button
+              type="button"
+              onClick={onToggleStar}
+              title={starred ? "Remove from Favorite" : "Mark as Favorite"}
+              aria-label={
+                starred
+                  ? `Remove ${recipientName} from Favorite`
+                  : `Mark ${recipientName} as Favorite`
+              }
+              className={`flex h-8 w-8 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-xs transition hover:border-[#06b6d4] ${
+                starred
+                  ? "text-amber-300"
+                  : "text-slate-400 hover:text-amber-200"
+              }`}
+            >
+              ★
+            </button>
+          )}
+
+          {onToggleSettings && (
+            <button
+              type="button"
+              onClick={onToggleSettings}
+              title="Chat Settings"
+              aria-label="Open Chat Settings"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+              </svg>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {callMode !== "none" && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/30 bg-[#0b1628] px-3 py-1.5 text-xs">
+          <div>
+            <p className="font-bold text-[#67e8f9]">
+              {callMode === "video" ? "1-to-1 Video Call" : "Voice Call"} with{" "}
+              {recipientName}
+            </p>
+            <p className="text-[10px] text-[#94a3b8]">
+              {callMode === "video"
+                ? `Camera ${cameraOn ? "On" : "Off"} · Mic ${
+                    micOn ? "On" : "Muted"
+                  }`
+                : `Mic ${micOn ? "On" : "Muted"}`}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {callMode === "video" && (
+              <button
+                type="button"
+                onClick={onToggleCamera}
+                className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[10px] font-bold text-white hover:border-[#06b6d4]"
+              >
+                {cameraOn ? "Cam Off" : "Cam On"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleMic}
+              className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[10px] font-bold text-white hover:border-[#06b6d4]"
+            >
+              {micOn ? "Mute" : "Unmute"}
+            </button>
+          </div>
+        </div>
+      )}
+    </header>
+  );
+}
+
+type MediaCallComposerProps = {
+  recipientName: string;
+  recipientCoords: Coordinates | null;
+  recipientAllowsDistance: boolean;
   disabled?: boolean;
   uploading?: boolean;
   blockedReason?: string | null;
@@ -43,8 +246,18 @@ type MediaCallComposerProps = {
   onLocationCaptured?: (coords: Coordinates) => void;
 };
 
+type FileKind = "Document" | "Music / Audio" | "Image / Video" | "File";
+
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_VN_SECONDS = 59; // 59 seconds max
+
+const ACCEPT_BY_CATEGORY = {
+  document: ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.md",
+  music: ".mp3,.wav,.ogg,.m4a,.aac,.flac,audio/*",
+  photo: ".jpg,.jpeg,.png,.webp,.gif,image/*",
+  video: ".mp4,.mov,.webm,video/*",
+  all: ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.md,.mp3,.wav,.ogg,.m4a,.aac,.flac,.jpg,.jpeg,.png,.webp,.gif,.mp4,.mov,.webm",
+};
 
 const BLOCKED_EXTENSIONS = [
   ".exe",
@@ -60,10 +273,7 @@ const BLOCKED_EXTENSIONS = [
   ".jar",
 ];
 
-function classifyFileKind(
-  fileName: string,
-  mimeType: string
-): "Document" | "Music / Audio" | "Image / Video" | "File" {
+function classifyFileKind(fileName: string, mimeType: string): FileKind {
   const lower = fileName.toLowerCase();
   if (
     mimeType.startsWith("audio/") ||
@@ -94,15 +304,8 @@ function formatSize(bytes: number): string {
 
 export default function MediaCallComposer({
   recipientName,
-  recipientHandle,
-  recipientAvatarUrl = null,
   recipientCoords,
   recipientAllowsDistance,
-  presenceText,
-  isOnline,
-  starred = false,
-  onToggleStar,
-  onToggleSettings,
   disabled = false,
   uploading = false,
   blockedReason = null,
@@ -115,7 +318,7 @@ export default function MediaCallComposer({
     file: File;
     name: string;
     sizeLabel: string;
-    kind: "Document" | "Music / Audio" | "Image / Video" | "File";
+    kind: FileKind;
   } | null>(null);
 
   const [isRecordingVn, setIsRecordingVn] = useState(false);
@@ -126,11 +329,8 @@ export default function MediaCallComposer({
     mimeType: string;
   } | null>(null);
 
-  const [callMode, setCallMode] = useState<"none" | "voice" | "video">("none");
-  const [cameraOn, setCameraOn] = useState(true);
-  const [micOn, setMicOn] = useState(true);
-
-  const [locMenuOpen, setLocMenuOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [fileAccept, setFileAccept] = useState(ACCEPT_BY_CATEGORY.all);
   const [myCoords, setMyCoords] = useState<Coordinates | null>(null);
   const [detectingLoc, setDetectingLoc] = useState(false);
   const [distanceAccepted, setDistanceAccepted] = useState(false);
@@ -181,6 +381,18 @@ export default function MediaCallComposer({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [isRecordingVn]);
+
+  function openCategoryPicker(acceptString: string) {
+    setErrorMsg(null);
+    setFileAccept(acceptString);
+    setAttachMenuOpen(false);
+    window.setTimeout(() => {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+        fileInputRef.current.click();
+      }
+    }, 0);
+  }
 
   function handleTextChange(e: React.ChangeEvent<HTMLInputElement>) {
     const nextValue = e.target.value;
@@ -330,7 +542,7 @@ export default function MediaCallComposer({
 
     setMyCoords(res.coords);
     onLocationCaptured?.(res.coords);
-    setLocMenuOpen(false);
+    setAttachMenuOpen(false);
 
     const mapsUrl = buildGoogleMapsPinUrl(
       res.coords.latitude,
@@ -397,7 +609,7 @@ export default function MediaCallComposer({
     setDistanceBanner(
       `Distance between you and ${recipientName}: ${formatRealDistance(km)}`
     );
-    setLocMenuOpen(false);
+    setAttachMenuOpen(false);
   }
 
   function handleSend(e: React.FormEvent) {
@@ -406,7 +618,7 @@ export default function MediaCallComposer({
 
     const cleanText = text.trim();
     if (!cleanText && !attachedFile && !readyVn) {
-      setErrorMsg("Type a message, attach a file, or record a VN.");
+      setErrorMsg("Type a message, attach something with 📎, or record a VN.");
       return;
     }
 
@@ -433,216 +645,144 @@ export default function MediaCallComposer({
   }
 
   return (
-    <div className="relative space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
-        <div className="flex items-center gap-3">
-          <div className="relative">
-            <AvatarCircle
-              name={recipientName}
-              avatarUrl={recipientAvatarUrl}
-              sizeClassName="h-11 w-11"
-            />
-            <span
-              className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#0b1628] ${
-                isOnline ? "bg-emerald-400" : "bg-amber-300"
-              }`}
-            />
-          </div>
-          <div>
-            <p className="text-sm font-black text-white">{recipientName}</p>
-            <p className="text-[11px] text-[#94a3b8]">
-              {recipientHandle} · {presenceText}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {callMode === "none" ? (
-            <>
-              <button
-                type="button"
-                disabled={isBlockedChat}
-                onClick={() => setCallMode("voice")}
-                title="Voice Call"
-                aria-label="Start Voice Call"
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-[#06b6d4] transition hover:border-[#06b6d4] hover:text-[#67e8f9] disabled:opacity-40"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                  className="h-4 w-4"
-                  aria-hidden="true"
-                >
-                  <path d="M6.62 10.79a15.053 15.053 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.24 1.01l-2.21 2.2Z" />
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                disabled={isBlockedChat}
-                onClick={() => setCallMode("video")}
-                title="Video Call"
-                aria-label="Start Video Call"
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-[#06b6d4] text-[#050914] transition hover:bg-[#67e8f9] disabled:opacity-40"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                  className="h-4 w-4"
-                  aria-hidden="true"
-                >
-                  <path d="M17 10.5V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.5l4 4v-11l-4 4Z" />
-                </svg>
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setCallMode("none")}
-              className="rounded-full border border-[#06b6d4] bg-[#050914] px-3.5 py-1.5 text-xs font-black text-[#67e8f9] hover:bg-[#06b6d4] hover:text-[#050914]"
-            >
-              End {callMode === "video" ? "Video" : "Voice"} Call
-            </button>
-          )}
-
-          {onToggleStar && (
-            <button
-              type="button"
-              onClick={onToggleStar}
-              title={starred ? "Remove from Favorite" : "Mark as Favorite"}
-              aria-label={
-                starred
-                  ? `Remove ${recipientName} from Favorite`
-                  : `Mark ${recipientName} as Favorite`
-              }
-              className={`flex h-9 w-9 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-sm transition hover:border-[#06b6d4] ${
-                starred
-                  ? "text-amber-300"
-                  : "text-slate-400 hover:text-amber-200"
-              }`}
-            >
-              ★
-            </button>
-          )}
-
-          {onToggleSettings && (
-            <button
-              type="button"
-              onClick={onToggleSettings}
-              title="Chat Settings"
-              aria-label="Open Chat Settings"
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                className="h-4 w-4"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-              </svg>
-            </button>
-          )}
-        </div>
-      </div>
-
+    <div className="relative space-y-2">
       {blockedReason && (
-        <div className="rounded-xl border border-amber-500/30 bg-[#050914] px-3.5 py-2 text-xs text-amber-200">
+        <div className="rounded-xl border border-amber-500/30 bg-[#0b1628] px-3 py-1.5 text-xs text-amber-200">
           {blockedReason}
         </div>
       )}
 
       {uploading && (
-        <div className="rounded-xl border border-cyan-500/30 bg-[#050914] px-3.5 py-2 text-xs font-bold text-[#67e8f9]">
+        <div className="rounded-xl border border-cyan-500/30 bg-[#0b1628] px-3 py-1.5 text-xs font-bold text-[#67e8f9]">
           Uploading attachment to Supabase Storage...
         </div>
       )}
 
-      {callMode !== "none" && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-500/30 bg-[#050914] p-3 text-xs">
-          <div>
-            <p className="font-bold text-[#67e8f9]">
-              {callMode === "video" ? "1-to-1 Video Call" : "Voice Call"} with{" "}
-              {recipientName}
-            </p>
-            <p className="text-[11px] text-[#94a3b8]">
-              {callMode === "video"
-                ? `Camera ${cameraOn ? "On" : "Off"} · Mic ${
-                    micOn ? "On" : "Muted"
-                  }`
-                : `Mic ${micOn ? "On" : "Muted"}`}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {callMode === "video" && (
-              <button
-                type="button"
-                onClick={() => setCameraOn((prev) => !prev)}
-                className="rounded-lg border border-slate-700 bg-[#0b1628] px-3 py-1.5 font-bold text-white hover:border-[#06b6d4]"
-              >
-                {cameraOn ? "Cam Off" : "Cam On"}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setMicOn((prev) => !prev)}
-              className="rounded-lg border border-slate-700 bg-[#0b1628] px-3 py-1.5 font-bold text-white hover:border-[#06b6d4]"
-            >
-              {micOn ? "Mute" : "Unmute"}
-            </button>
-          </div>
-        </div>
-      )}
-
       {distanceBanner && (
-        <div className="rounded-xl border border-cyan-500/30 bg-[#050914] px-3.5 py-2 text-xs font-bold text-[#67e8f9]">
+        <div className="rounded-xl border border-cyan-500/30 bg-[#0b1628] px-3 py-1.5 text-xs font-bold text-[#67e8f9]">
           {distanceBanner}
         </div>
       )}
 
       {errorMsg && (
-        <p className="rounded-xl border border-rose-500/30 bg-[#050914] px-3.5 py-2 text-xs text-rose-300">
+        <p className="rounded-xl border border-rose-500/30 bg-[#0b1628] px-3 py-1.5 text-xs text-rose-300">
           {errorMsg}
         </p>
       )}
 
-      {locMenuOpen && (
-        <div className="space-y-2.5 rounded-2xl border border-cyan-500/30 bg-[#050914] p-3.5 shadow-xl">
-          <div className="flex flex-wrap gap-2">
+      {attachMenuOpen && (
+        <div className="space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 shadow-xl">
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              disabled={isBlockedChat}
+              onClick={() => openCategoryPicker(ACCEPT_BY_CATEGORY.document)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl border border-slate-800 bg-[#050914] px-2 py-2.5 text-center transition hover:border-[#06b6d4] disabled:opacity-40"
+            >
+              <span className="text-base leading-none" aria-hidden="true">
+                📄
+              </span>
+              <span className="text-[10px] font-medium text-slate-200">
+                Document
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBlockedChat}
+              onClick={() => openCategoryPicker(ACCEPT_BY_CATEGORY.music)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl border border-slate-800 bg-[#050914] px-2 py-2.5 text-center transition hover:border-[#06b6d4] disabled:opacity-40"
+            >
+              <span className="text-base leading-none" aria-hidden="true">
+                🎵
+              </span>
+              <span className="text-[10px] font-medium text-slate-200">
+                Music
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBlockedChat}
+              onClick={() => openCategoryPicker(ACCEPT_BY_CATEGORY.photo)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl border border-slate-800 bg-[#050914] px-2 py-2.5 text-center transition hover:border-[#06b6d4] disabled:opacity-40"
+            >
+              <span className="text-base leading-none" aria-hidden="true">
+                🖼️
+              </span>
+              <span className="text-[10px] font-medium text-slate-200">
+                Photos
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBlockedChat}
+              onClick={() => openCategoryPicker(ACCEPT_BY_CATEGORY.video)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl border border-slate-800 bg-[#050914] px-2 py-2.5 text-center transition hover:border-[#06b6d4] disabled:opacity-40"
+            >
+              <span className="text-base leading-none" aria-hidden="true">
+                🎬
+              </span>
+              <span className="text-[10px] font-medium text-slate-200">
+                Videos
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBlockedChat}
+              onClick={() => openCategoryPicker(ACCEPT_BY_CATEGORY.all)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl border border-slate-800 bg-[#050914] px-2 py-2.5 text-center transition hover:border-[#06b6d4] disabled:opacity-40"
+            >
+              <span className="text-base leading-none" aria-hidden="true">
+                📁
+              </span>
+              <span className="text-[10px] font-medium text-slate-200">
+                Files
+              </span>
+            </button>
+
             <button
               type="button"
               disabled={isBlockedChat || detectingLoc}
               onClick={() => void handleSendMyLocation()}
-              className="rounded-xl bg-[#06b6d4] px-3.5 py-2 text-xs font-black text-[#050914] transition hover:bg-[#67e8f9] disabled:opacity-40"
+              className="flex flex-col items-center justify-center gap-1 rounded-xl border border-slate-800 bg-[#050914] px-2 py-2.5 text-center transition hover:border-[#06b6d4] disabled:opacity-40"
             >
-              {detectingLoc ? "Detecting..." : "Send your location"}
+              <span className="text-base leading-none" aria-hidden="true">
+                📍
+              </span>
+              <span className="text-[10px] font-medium text-slate-200">
+                {detectingLoc ? "Locating" : "Location"}
+              </span>
             </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-2">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-slate-300">
+              <input
+                type="checkbox"
+                checked={distanceAccepted}
+                onChange={(e) => setDistanceAccepted(e.target.checked)}
+                className="accent-[#06b6d4]"
+              />
+              <span>Allow distance check</span>
+            </label>
+
             <button
               type="button"
               disabled={isBlockedChat || detectingLoc}
               onClick={() => void handleDetectDistance()}
-              className="rounded-xl border border-slate-700 bg-[#0b1628] px-3.5 py-2 text-xs font-bold text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9] disabled:opacity-40"
+              className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[10px] font-bold text-[#67e8f9] hover:border-[#06b6d4] disabled:opacity-40"
             >
-              Detect the distance between you
+              Detect Distance
             </button>
           </div>
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
-            <input
-              type="checkbox"
-              checked={distanceAccepted}
-              onChange={(e) => setDistanceAccepted(e.target.checked)}
-              className="accent-[#06b6d4]"
-            />
-            <span>I accept permission to detect distance</span>
-          </label>
         </div>
       )}
 
       {(attachedFile || readyVn || isRecordingVn) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-700 bg-[#050914] px-3.5 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-1.5 text-xs">
           {isRecordingVn ? (
             <span className="font-bold text-[#06b6d4]">
               Recording VN... {vnSeconds}s / {MAX_VN_SECONDS}s
@@ -689,48 +829,20 @@ export default function MediaCallComposer({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.mp3,.wav,.ogg,.m4a,.jpg,.jpeg,.png,.webp,.mp4,.mov"
+          accept={fileAccept}
           onChange={handleFileChange}
           className="hidden"
         />
 
         <button
           type="button"
-          disabled={isBlockedChat || detectingLoc}
-          onClick={() => setLocMenuOpen((prev) => !prev)}
-          title="Location"
-          aria-label="Location options"
-          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-[#06b6d4] transition hover:border-[#06b6d4] hover:text-[#67e8f9] disabled:opacity-40"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="currentColor"
-            className="h-4 w-4"
-            aria-hidden="true"
-          >
-            <path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5Z" />
-          </svg>
-        </button>
-
-        <button
-          type="button"
           disabled={isBlockedChat}
-          onClick={() => fileInputRef.current?.click()}
-          title="Attach File (Max 50 MB)"
-          aria-label="Attach File up to 50 MB"
-          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9] disabled:opacity-40"
+          onClick={() => setAttachMenuOpen((prev) => !prev)}
+          title="Attach files, media, or location"
+          aria-label="Attach files, media, or location"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-base text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9] disabled:opacity-40"
         >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            className="h-4 w-4"
-            aria-hidden="true"
-          >
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-          </svg>
+          <span aria-hidden="true">📎</span>
         </button>
 
         {!hasTypedText && (
@@ -753,7 +865,7 @@ export default function MediaCallComposer({
             className={`flex h-10 shrink-0 items-center justify-center gap-1 rounded-full border px-3 transition disabled:opacity-40 ${
               isRecordingVn
                 ? "border-[#06b6d4] bg-[#06b6d4]/20 text-[#67e8f9]"
-                : "border-slate-700 bg-[#050914] text-slate-200 hover:border-[#06b6d4] hover:text-[#67e8f9]"
+                : "border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4] hover:text-[#67e8f9]"
             }`}
           >
             <svg
@@ -776,7 +888,7 @@ export default function MediaCallComposer({
           disabled={isBlockedChat}
           onChange={handleTextChange}
           placeholder={`Message ${recipientName}`}
-          className="min-w-0 flex-1 rounded-full border border-slate-700 bg-[#050914] px-4 py-2.5 text-sm text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4] disabled:opacity-40"
+          className="min-w-0 flex-1 rounded-full border border-slate-700 bg-[#0b1628] px-4 py-2.5 text-sm text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4] disabled:opacity-40"
         />
 
         <button

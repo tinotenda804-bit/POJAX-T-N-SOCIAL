@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase";
 import AvatarCircle from "@/components/pojax/AvatarCircle";
 import ConfirmDeleteModal from "@/components/pojax/ConfirmDeleteModal";
 import MediaCallComposer, {
+  ChatTopBar,
   OutgoingMessageDraft,
 } from "@/components/messages/MediaCallComposer";
 import { Coordinates } from "@/lib/pojaxLocation";
@@ -278,6 +279,10 @@ export default function MessagesPage() {
 
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [chatNotice, setChatNotice] = useState<string | null>(null);
+
+  const [callMode, setCallMode] = useState<"none" | "voice" | "video">("none");
+  const [cameraOn, setCameraOn] = useState(true);
+  const [micOn, setMicOn] = useState(true);
 
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -856,6 +861,7 @@ export default function MessagesPage() {
       setSelectedMsgId(null);
       setEditingMsgId(null);
       setChatNotice(null);
+      setCallMode("none");
       markThreadAsRead(userId);
     },
     [markThreadAsRead]
@@ -1538,28 +1544,46 @@ export default function MessagesPage() {
       ) : (
         /* VIEW 2: OPEN CHAT THREAD */
         <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
-          {/* Top bar: leave ONLY the back button < */}
-          <div className="sticky top-0 z-20 shrink-0 bg-[#050914]/95 backdrop-blur-md">
-            <div className="flex items-center px-4 py-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setChatOpen(false);
-                  setChatSettingsOpen(false);
-                  setSelectedMsgId(null);
-                  setEditingMsgId(null);
-                }}
-                aria-label="Back to messages"
-                className="flex h-9 items-center gap-2 rounded-full border border-slate-700 bg-[#0b1628] px-3.5 text-xs font-black text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-              >
-                <span>&lt;</span>
-                <span className="truncate">
-                  {activeThread?.name || "Messages"}
-                </span>
-              </button>
-            </div>
-            <div className="border-b border-slate-800" />
-          </div>
+          <ChatTopBar
+            recipientName={activeThread?.name || "User"}
+            recipientHandle={activeThread?.handle || "@user"}
+            recipientAvatarUrl={activeThread?.avatarUrl || null}
+            presenceText={
+              activeThread
+                ? formatLoginPresence(
+                    activeThread.isOnline,
+                    activeThread.lastLoginAt,
+                    nowMs
+                  )
+                : "Recently active"
+            }
+            isOnline={Boolean(activeThread?.isOnline)}
+            starred={Boolean(activeThread?.starred)}
+            callMode={callMode}
+            cameraOn={cameraOn}
+            micOn={micOn}
+            disabled={!activeThread || Boolean(blockedReason)}
+            onBack={() => {
+              setChatOpen(false);
+              setChatSettingsOpen(false);
+              setSelectedMsgId(null);
+              setEditingMsgId(null);
+              setCallMode("none");
+            }}
+            onStartVoiceCall={() => setCallMode("voice")}
+            onStartVideoCall={() => setCallMode("video")}
+            onEndCall={() => setCallMode("none")}
+            onToggleCamera={() => setCameraOn((prev) => !prev)}
+            onToggleMic={() => setMicOn((prev) => !prev)}
+            onToggleStar={
+              activeThread ? () => toggleStar(activeThread.userId) : undefined
+            }
+            onToggleSettings={
+              activeThread
+                ? () => setChatSettingsOpen((prev) => !prev)
+                : undefined
+            }
+          />
 
           {chatSettingsOpen && activeThread && (
             <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
@@ -1645,12 +1669,12 @@ export default function MessagesPage() {
           <section className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
             {!activeThread ? (
               <p className="py-12 text-center text-xs text-[#94a3b8]">
-                Tap &lt; Messages to pick someone to chat with.
+                Tap &lt; to pick someone to chat with.
               </p>
             ) : threadMessages.length === 0 ? (
               <p className="py-12 text-center text-xs text-[#94a3b8]">
                 Start Conversation with {activeThread.name}. Send a message,
-                file (up to 50 MB), voice note (up to 59s), or location below.
+                attach files or location with 📎, or record a VN below.
               </p>
             ) : (
               threadMessages.map((msg) => {
@@ -1900,34 +1924,11 @@ export default function MessagesPage() {
             <div ref={bottomOfMessagesRef} />
           </section>
 
-          <div className="shrink-0 border-t border-slate-800/80 bg-[#050914] px-4 py-2.5">
+          <div className="shrink-0 border-t border-slate-800 bg-[#050914] px-3 py-2.5">
             <MediaCallComposer
               recipientName={activeThread?.name || "User"}
-              recipientHandle={activeThread?.handle || "@user"}
-              recipientAvatarUrl={activeThread?.avatarUrl || null}
               recipientCoords={activeThread?.coords ?? null}
               recipientAllowsDistance={Boolean(activeThread?.allowsDistance)}
-              presenceText={
-                activeThread
-                  ? formatLoginPresence(
-                      activeThread.isOnline,
-                      activeThread.lastLoginAt,
-                      nowMs
-                    )
-                  : "Recently active"
-              }
-              isOnline={Boolean(activeThread?.isOnline)}
-              starred={Boolean(activeThread?.starred)}
-              onToggleStar={
-                activeThread
-                  ? () => toggleStar(activeThread.userId)
-                  : undefined
-              }
-              onToggleSettings={
-                activeThread
-                  ? () => setChatSettingsOpen((prev) => !prev)
-                  : undefined
-              }
               disabled={!activeThread}
               uploading={uploadingMedia}
               blockedReason={blockedReason}
