@@ -48,9 +48,7 @@ export type ChatTopHeaderProps = {
 
 export function ChatTopBar({
   recipientName,
-  recipientHandle,
   recipientAvatarUrl = null,
-  presenceText,
   isOnline,
   starred = false,
   callMode,
@@ -77,7 +75,7 @@ export function ChatTopBar({
             title="Back to messages"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-xs font-black text-white transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
           >
-            <span>&lt;</span>
+            &lt;
           </button>
 
           <div className="relative shrink-0">
@@ -96,9 +94,6 @@ export function ChatTopBar({
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs font-black text-white">
               {recipientName}
-            </p>
-            <p className="truncate text-[10px] text-[#94a3b8]">
-              {recipientHandle} · {presenceText}
             </p>
           </div>
         </div>
@@ -554,9 +549,7 @@ export default function MediaCallComposer({
     );
 
     onSendMessage({
-      text: `My location: ${res.coords.latitude.toFixed(
-        5
-      )}, ${res.coords.longitude.toFixed(5)}`,
+      text: "My location",
       mapUrl: mapsUrl,
       staticMapUrl,
       coords: res.coords,
@@ -649,12 +642,6 @@ export default function MediaCallComposer({
       {blockedReason && (
         <div className="rounded-xl border border-amber-500/30 bg-[#0b1628] px-3 py-1.5 text-xs text-amber-200">
           {blockedReason}
-        </div>
-      )}
-
-      {uploading && (
-        <div className="rounded-xl border border-cyan-500/30 bg-[#0b1628] px-3 py-1.5 text-xs font-bold text-[#67e8f9]">
-          Uploading attachment to Supabase Storage...
         </div>
       )}
 

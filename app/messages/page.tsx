@@ -38,6 +38,8 @@ type PersistedChatMessage = {
   recipientId: string;
   sender: "me" | "them";
   text: string;
+  fileName?: string;
+  fileKind?: string;
   attachmentLabel?: string;
   voiceNoteLabel?: string;
   mediaUrl?: string | null;
@@ -63,7 +65,7 @@ type DeleteTarget =
 
 const STORAGE_BUCKET = "message-media";
 const SIGNED_URL_TTL_SECONDS = 900;
-const LONG_PRESS_MS = 450;
+const LONG_PRESS_MS = 350;
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 
 function getReadStorageKey(userId: string): string {
@@ -120,6 +122,25 @@ function parseTimestampMs(raw: unknown): number {
 
 function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function isAudioMedia(msg: PersistedChatMessage): boolean {
+  const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
+  return (
+    msg.fileKind === "Music / Audio" ||
+    Boolean(msg.voiceNoteLabel) ||
+    /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/.test(name)
+  );
+}
+
+function isImageMedia(msg: PersistedChatMessage): boolean {
+  const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
+  return /\.(jpg|jpeg|png|webp|gif)$/.test(name);
+}
+
+function isVideoMedia(msg: PersistedChatMessage): boolean {
+  const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
+  return /\.(mp4|mov|webm)$/.test(name) && !msg.voiceNoteLabel;
 }
 
 function formatLoginPresence(
@@ -228,6 +249,8 @@ function normalizeMessageRow(
     recipientId,
     sender: isMe ? "me" : "them",
     text: isDeletedForEveryone ? "" : body,
+    fileName: isDeletedForEveryone ? undefined : rawFileName,
+    fileKind: isDeletedForEveryone ? undefined : rawFileKind,
     attachmentLabel: isDeletedForEveryone ? undefined : attachmentLabel,
     voiceNoteLabel: isDeletedForEveryone ? undefined : voiceNoteLabel,
     mediaUrl: null,
@@ -248,7 +271,7 @@ function buildPreviewFromMessage(msg: PersistedChatMessage): string {
   const content =
     msg.voiceNoteLabel ||
     msg.attachmentLabel ||
-    (msg.mapUrl ? "Shared a map location" : "") ||
+    (msg.mapUrl ? "My location" : "") ||
     msg.text ||
     "Sent a message";
   return msg.sender === "me" ? `You: ${content}` : content;
@@ -692,6 +715,8 @@ export default function MessagesPage() {
                 return {
                   ...m,
                   text: "",
+                  fileName: undefined,
+                  fileKind: undefined,
                   attachmentLabel: undefined,
                   voiceNoteLabel: undefined,
                   mediaUrl: null,
@@ -900,6 +925,33 @@ export default function MessagesPage() {
     );
   }
 
+  async function handleDownloadMessageMedia(msg: PersistedChatMessage) {
+    setSelectedMsgId(null);
+    if (!msg.storagePath || msg.deletedForEveryone) return;
+    const url = msg.mediaUrl || (await createSignedUrlForPath(msg.storagePath));
+    if (!url) return;
+
+    try {
+      const response = await fetch(url);
+      const blob = await response.blob();
+      const objectUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = msg.fileName || "attachment";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1500);
+    } catch {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = msg.fileName || "attachment";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+  }
+
   async function uploadDraftMedia(
     userId: string,
     draft: OutgoingMessageDraft,
@@ -962,6 +1014,13 @@ export default function MessagesPage() {
     });
 
     const localId = `msg-${sentAt}`;
+    const localObjectUrl =
+      draft.fileBlob
+        ? window.URL.createObjectURL(draft.fileBlob)
+        : draft.voiceNoteBlob
+        ? window.URL.createObjectURL(draft.voiceNoteBlob)
+        : null;
+
     const voiceNoteLabel =
       draft.voiceNoteSeconds !== undefined
         ? `Voice Note (${draft.voiceNoteSeconds}s / 59s max)`
@@ -996,9 +1055,11 @@ export default function MessagesPage() {
       recipientId: activeThread.userId,
       sender: "me",
       text: draft.text,
+      fileName: draft.fileName,
+      fileKind: draft.fileKind,
       attachmentLabel,
       voiceNoteLabel,
-      mediaUrl: uploaded.mediaUrl,
+      mediaUrl: uploaded.mediaUrl || localObjectUrl,
       storagePath: uploaded.storagePath,
       mapUrl: draft.mapUrl,
       staticMapUrl: draft.staticMapUrl,
@@ -1134,6 +1195,8 @@ export default function MessagesPage() {
             ? {
                 ...m,
                 text: "",
+                fileName: undefined,
+                fileKind: undefined,
                 attachmentLabel: undefined,
                 voiceNoteLabel: undefined,
                 mediaUrl: null,
@@ -1681,6 +1744,9 @@ export default function MessagesPage() {
                 const isMe = msg.sender === "me";
                 const isSelected = selectedMsgId === msg.id;
                 const isEditing = editingMsgId === msg.id;
+                const audioItem = isAudioMedia(msg);
+                const imageItem = isImageMedia(msg);
+                const videoItem = isVideoMedia(msg);
 
                 return (
                   <div
@@ -1731,6 +1797,7 @@ export default function MessagesPage() {
                               {msg.mediaUrl ? (
                                 <audio
                                   controls
+                                  preload="metadata"
                                   src={msg.mediaUrl}
                                   className="h-8 w-56 max-w-full"
                                 />
@@ -1742,38 +1809,51 @@ export default function MessagesPage() {
                                   }
                                   className="text-xs font-black underline"
                                 >
-                                  Load audio player (15m signed link)
+                                  Play voice note
                                 </button>
                               ) : null}
                             </div>
                           )}
 
-                          {msg.attachmentLabel && (
-                            <div className="space-y-1">
+                          {!msg.voiceNoteLabel && msg.attachmentLabel && (
+                            <div className="space-y-1.5">
                               <p className="break-all font-bold">
                                 {msg.attachmentLabel}
                               </p>
-                              {msg.mediaUrl ? (
-                                <a
-                                  href={msg.mediaUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  download
-                                  className="inline-block text-xs font-black underline"
-                                >
-                                  Open / Download file (15m link)
-                                </a>
-                              ) : msg.storagePath ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void refreshMessageSignedUrl(msg)
-                                  }
-                                  className="text-xs font-black underline"
-                                >
-                                  Refresh signed download link
-                                </button>
-                              ) : null}
+                              {audioItem &&
+                                (msg.mediaUrl ? (
+                                  <audio
+                                    controls
+                                    preload="metadata"
+                                    src={msg.mediaUrl}
+                                    className="h-8 w-56 max-w-full"
+                                  />
+                                ) : msg.storagePath ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void refreshMessageSignedUrl(msg)
+                                    }
+                                    className="text-xs font-black underline"
+                                  >
+                                    Play music
+                                  </button>
+                                ) : null)}
+                              {imageItem && msg.mediaUrl && (
+                                <img
+                                  src={msg.mediaUrl}
+                                  alt={msg.fileName || "Attached image"}
+                                  className="max-h-48 w-full rounded-xl object-cover"
+                                />
+                              )}
+                              {videoItem && msg.mediaUrl && (
+                                <video
+                                  controls
+                                  preload="metadata"
+                                  src={msg.mediaUrl}
+                                  className="max-h-48 w-full rounded-xl bg-black"
+                                />
+                              )}
                             </div>
                           )}
 
@@ -1809,31 +1889,22 @@ export default function MessagesPage() {
                                 </button>
                               </div>
                             </div>
+                          ) : msg.mapUrl ? (
+                            <a
+                              href={msg.mapUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-sm font-black underline"
+                            >
+                              <span aria-hidden="true">📍</span>
+                              <span>My location</span>
+                            </a>
                           ) : (
                             msg.text && (
                               <p className="whitespace-pre-wrap text-sm">
                                 {msg.text}
                               </p>
                             )
-                          )}
-
-                          {msg.staticMapUrl && (
-                            <img
-                              src={msg.staticMapUrl}
-                              alt="Shared map location"
-                              className="h-36 w-full rounded-xl object-cover"
-                            />
-                          )}
-
-                          {msg.mapUrl && (
-                            <a
-                              href={msg.mapUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-block text-xs font-black underline"
-                            >
-                              View on Google Maps
-                            </a>
                           )}
                         </>
                       )}
@@ -1848,6 +1919,16 @@ export default function MessagesPage() {
 
                     {isSelected && !msg.deletedForEveryone && (
                       <div className="mt-1.5 flex flex-wrap gap-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-2 text-[11px] shadow-xl">
+                        {(msg.storagePath || msg.mediaUrl) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadMessageMedia(msg)}
+                            className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-[#67e8f9] hover:bg-slate-900"
+                          >
+                            Download
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={() =>
@@ -1876,7 +1957,7 @@ export default function MessagesPage() {
                           </button>
                         )}
 
-                        {isMe && msg.text && (
+                        {isMe && msg.text && !msg.mapUrl && (
                           <button
                             type="button"
                             onClick={() => {
