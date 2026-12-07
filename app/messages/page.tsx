@@ -50,9 +50,16 @@ type PersistedChatMessage = {
   timeLabel: string;
   createdAtMs: number;
   isReadByMe: boolean;
+  deletedForEveryone?: boolean;
   edited?: boolean;
   marked?: boolean;
   reported?: boolean;
+};
+
+type PersonalChatAppearance = {
+  bgColor: string;
+  fontSize: "sm" | "md" | "lg";
+  textColor: string;
 };
 
 type FilterMode = "all" | "unread" | "starred";
@@ -67,9 +74,79 @@ const STORAGE_BUCKET = "message-media";
 const SIGNED_URL_TTL_SECONDS = 900;
 const LONG_PRESS_MS = 350;
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const DELETE_FOR_EVERYONE_WINDOW_MS = 60 * 60 * 1000;
+
+const DEFAULT_APPEARANCE: PersonalChatAppearance = {
+  bgColor: "#050914",
+  fontSize: "md",
+  textColor: "#ffffff",
+};
+
+const BG_COLOR_OPTIONS = [
+  { label: "Midnight", value: "#050914" },
+  { label: "Slate Navy", value: "#0b1628" },
+  { label: "Deep Teal", value: "#06202a" },
+  { label: "Charcoal", value: "#14171f" },
+  { label: "Plum Dark", value: "#1c1026" },
+  { label: "Forest Dark", value: "#081f18" },
+];
+
+const TEXT_COLOR_OPTIONS = [
+  { label: "Pure White", value: "#ffffff" },
+  { label: "Ice Cyan", value: "#67e8f9" },
+  { label: "Soft Mint", value: "#a7f3d0" },
+  { label: "Warm Gold", value: "#fde68a" },
+  { label: "Soft Rose", value: "#fecdd3" },
+  { label: "Cool Silver", value: "#cbd5e1" },
+];
 
 function getReadStorageKey(userId: string): string {
   return `pojax-read-timestamps-${userId}`;
+}
+
+function getAppearanceStorageKey(userId: string | null): string {
+  return `pojax-personal-chat-appearance-${userId || "guest"}`;
+}
+
+function loadAppearance(userId: string | null): PersonalChatAppearance {
+  if (typeof window === "undefined") return DEFAULT_APPEARANCE;
+  try {
+    const raw = window.localStorage.getItem(getAppearanceStorageKey(userId));
+    if (!raw) return DEFAULT_APPEARANCE;
+    const parsed = JSON.parse(raw) as Partial<PersonalChatAppearance>;
+    const bgColor =
+      typeof parsed.bgColor === "string" && parsed.bgColor.trim()
+        ? parsed.bgColor.trim()
+        : DEFAULT_APPEARANCE.bgColor;
+    const fontSize =
+      parsed.fontSize === "sm" ||
+      parsed.fontSize === "md" ||
+      parsed.fontSize === "lg"
+        ? parsed.fontSize
+        : DEFAULT_APPEARANCE.fontSize;
+    const textColor =
+      typeof parsed.textColor === "string" && parsed.textColor.trim()
+        ? parsed.textColor.trim()
+        : DEFAULT_APPEARANCE.textColor;
+    return { bgColor, fontSize, textColor };
+  } catch {
+    return DEFAULT_APPEARANCE;
+  }
+}
+
+function saveAppearance(
+  userId: string | null,
+  appearance: PersonalChatAppearance
+) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      getAppearanceStorageKey(userId),
+      JSON.stringify(appearance)
+    );
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function loadReadMap(userId: string | null): Record<string, number> {
@@ -137,7 +214,7 @@ function isImageMedia(msg: PersistedChatMessage): boolean {
   if (msg.voiceNoteLabel || isAudioMedia(msg)) return false;
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
   return (
-    (/\.(jpg|jpeg|png|webp|gif)$/.test(name)) ||
+    /\.(jpg|jpeg|png|webp|gif)$/.test(name) ||
     (msg.fileKind === "Image / Video" && !/\.(mp4|mov|webm)$/.test(name))
   );
 }
@@ -271,11 +348,10 @@ function normalizeMessageRow(
   authedId: string,
   fallbackId: string,
   readMap: Record<string, number>
-): PersistedChatMessage | null {
+): PersistedChatMessage {
   const isDeletedForEveryone = Boolean(
     row.deleted_for_everyone ?? row.is_deleted_for_everyone ?? false
   );
-  if (isDeletedForEveryone) return null;
 
   const senderId = String(
     row.sender_id || row.from_user_id || row.user_id || ""
@@ -283,32 +359,37 @@ function normalizeMessageRow(
   const recipientId = String(
     row.recipient_id || row.receiver_id || row.to_user_id || ""
   );
-  const body = String(row.body || row.content || row.message || row.text || "");
+  const body = isDeletedForEveryone
+    ? ""
+    : String(row.body || row.content || row.message || row.text || "");
 
-  const rawFileName =
-    typeof row.file_name === "string" && row.file_name.trim()
-      ? row.file_name.trim()
-      : undefined;
+  const rawFileName = isDeletedForEveryone
+    ? undefined
+    : typeof row.file_name === "string" && row.file_name.trim()
+    ? row.file_name.trim()
+    : undefined;
   const rawFileKind =
     typeof row.file_kind === "string" && row.file_kind.trim()
       ? row.file_kind.trim()
       : "File";
-  const rawFileSize =
-    typeof row.file_size_label === "string" && row.file_size_label.trim()
-      ? row.file_size_label.trim()
-      : "";
+  const rawFileSize = isDeletedForEveryone
+    ? ""
+    : typeof row.file_size_label === "string" && row.file_size_label.trim()
+    ? row.file_size_label.trim()
+    : "";
 
   const attachmentLabel = rawFileName
     ? `${rawFileKind}: ${rawFileName}${rawFileSize ? ` (${rawFileSize})` : ""}`
     : undefined;
 
-  const rawVnSeconds =
-    typeof row.voice_note_seconds === "number"
-      ? row.voice_note_seconds
-      : typeof row.voice_note_seconds === "string" &&
-        row.voice_note_seconds.trim()
-      ? Number(row.voice_note_seconds)
-      : undefined;
+  const rawVnSeconds = isDeletedForEveryone
+    ? undefined
+    : typeof row.voice_note_seconds === "number"
+    ? row.voice_note_seconds
+    : typeof row.voice_note_seconds === "string" &&
+      row.voice_note_seconds.trim()
+    ? Number(row.voice_note_seconds)
+    : undefined;
 
   const voiceNoteLabel =
     typeof rawVnSeconds === "number" &&
@@ -317,20 +398,23 @@ function normalizeMessageRow(
       ? `Voice Note (${rawVnSeconds}s / 59s max)`
       : undefined;
 
-  const storagePath =
-    typeof row.storage_path === "string" && row.storage_path.trim()
-      ? row.storage_path.trim()
-      : null;
+  const storagePath = isDeletedForEveryone
+    ? null
+    : typeof row.storage_path === "string" && row.storage_path.trim()
+    ? row.storage_path.trim()
+    : null;
 
-  const mapUrl =
-    typeof row.map_url === "string" && row.map_url.trim()
-      ? row.map_url.trim()
-      : undefined;
+  const mapUrl = isDeletedForEveryone
+    ? undefined
+    : typeof row.map_url === "string" && row.map_url.trim()
+    ? row.map_url.trim()
+    : undefined;
 
-  const staticMapUrl =
-    typeof row.static_map_url === "string" && row.static_map_url.trim()
-      ? row.static_map_url.trim()
-      : null;
+  const staticMapUrl = isDeletedForEveryone
+    ? null
+    : typeof row.static_map_url === "string" && row.static_map_url.trim()
+    ? row.static_map_url.trim()
+    : null;
 
   const createdAtMs = parseTimestampMs(row.created_at);
   const timeLabel = createdAtMs
@@ -367,10 +451,16 @@ function normalizeMessageRow(
     timeLabel,
     createdAtMs,
     isReadByMe,
+    deletedForEveryone: isDeletedForEveryone,
   };
 }
 
 function buildPreviewFromMessage(msg: PersistedChatMessage): string {
+  if (msg.deletedForEveryone) {
+    return msg.sender === "me"
+      ? "You: This message is deleted"
+      : "This message is deleted";
+  }
   const content =
     msg.voiceNoteLabel ||
     msg.attachmentLabel ||
@@ -400,6 +490,10 @@ export default function MessagesPage() {
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [nowMs, setNowMs] = useState<number>(0);
 
+  const [appearance, setAppearance] =
+    useState<PersonalChatAppearance>(DEFAULT_APPEARANCE);
+  const [personalSettingsOpen, setPersonalSettingsOpen] = useState(false);
+
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<DeleteTarget>(null);
@@ -422,6 +516,14 @@ export default function MessagesPage() {
   const longPressTriggeredRef = useRef(false);
   const bottomOfMessagesRef = useRef<HTMLDivElement | null>(null);
 
+  function updatePersonalAppearance(patch: Partial<PersonalChatAppearance>) {
+    setAppearance((prev) => {
+      const next = { ...prev, ...patch };
+      saveAppearance(currentUserId, next);
+      return next;
+    });
+  }
+
   const createSignedUrlForPath = useCallback(
     async (storagePath: string): Promise<string | null> => {
       const { data, error } = await supabase.storage
@@ -438,6 +540,7 @@ export default function MessagesPage() {
       const paths = Array.from(
         new Set(
           items
+            .filter((m) => !m.deletedForEveryone)
             .map((m) => m.storagePath)
             .filter((p): p is string => Boolean(p && p.trim()))
         )
@@ -459,7 +562,7 @@ export default function MessagesPage() {
       }
 
       return items.map((m) =>
-        m.storagePath && urlMap.has(m.storagePath)
+        !m.deletedForEveryone && m.storagePath && urlMap.has(m.storagePath)
           ? { ...m, mediaUrl: urlMap.get(m.storagePath) || null }
           : m
       );
@@ -554,6 +657,7 @@ export default function MessagesPage() {
         if (!active) return;
         const authedId = user?.id ?? null;
         setCurrentUserId(authedId);
+        setAppearance(loadAppearance(authedId));
         const readMap = loadReadMap(authedId);
 
         if (authedId) {
@@ -664,7 +768,6 @@ export default function MessagesPage() {
                 readMap
               )
             )
-            .filter((m): m is PersistedChatMessage => m !== null)
             .filter(
               (m) =>
                 Boolean(m.id) &&
@@ -739,7 +842,6 @@ export default function MessagesPage() {
           );
 
           if (
-            !normalized ||
             !normalized.id ||
             !normalized.senderId ||
             normalized.recipientId !== currentUserId
@@ -750,9 +852,10 @@ export default function MessagesPage() {
           const isCurrentlyOpen =
             chatOpen && activeUserId === normalized.senderId;
 
-          const signedUrl = normalized.storagePath
-            ? await createSignedUrlForPath(normalized.storagePath)
-            : null;
+          const signedUrl =
+            !normalized.deletedForEveryone && normalized.storagePath
+              ? await createSignedUrlForPath(normalized.storagePath)
+              : null;
           const createdMs = normalized.createdAtMs || Date.now();
           const hydrated: PersistedChatMessage = {
             ...normalized,
@@ -822,7 +925,25 @@ export default function MessagesPage() {
 
           if (isDeletedForEveryone) {
             setSelectedMsgId((curr) => (curr === updatedId ? null : curr));
-            setMessages((prev) => prev.filter((m) => m.id !== updatedId));
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === updatedId
+                  ? {
+                      ...m,
+                      deletedForEveryone: true,
+                      text: "",
+                      fileName: undefined,
+                      fileSizeLabel: undefined,
+                      attachmentLabel: undefined,
+                      voiceNoteLabel: undefined,
+                      mediaUrl: null,
+                      storagePath: null,
+                      mapUrl: undefined,
+                      staticMapUrl: null,
+                    }
+                  : m
+              )
+            );
             return;
           }
 
@@ -1027,7 +1148,7 @@ export default function MessagesPage() {
   }
 
   async function refreshMessageSignedUrl(msg: PersistedChatMessage) {
-    if (!msg.storagePath) return;
+    if (!msg.storagePath || msg.deletedForEveryone) return;
     const freshUrl = await createSignedUrlForPath(msg.storagePath);
     if (!freshUrl) return;
     setMessages((prev) =>
@@ -1039,6 +1160,7 @@ export default function MessagesPage() {
     msg: PersistedChatMessage,
     unlockBlur = false
   ) {
+    if (msg.deletedForEveryone) return;
     setSelectedMsgId(null);
     setUnlockingMediaId(msg.id);
 
@@ -1149,12 +1271,11 @@ export default function MessagesPage() {
     });
 
     const localId = `msg-${sentAt}`;
-    const localObjectUrl =
-      draft.fileBlob
-        ? window.URL.createObjectURL(draft.fileBlob)
-        : draft.voiceNoteBlob
-        ? window.URL.createObjectURL(draft.voiceNoteBlob)
-        : null;
+    const localObjectUrl = draft.fileBlob
+      ? window.URL.createObjectURL(draft.fileBlob)
+      : draft.voiceNoteBlob
+      ? window.URL.createObjectURL(draft.voiceNoteBlob)
+      : null;
 
     const voiceNoteLabel =
       draft.voiceNoteSeconds !== undefined
@@ -1319,7 +1440,37 @@ export default function MessagesPage() {
 
     if (target.kind === "message_everyone") {
       const targetMsg = messages.find((m) => m.id === target.id);
-      setMessages((prev) => prev.filter((m) => m.id !== target.id));
+      const refTime = nowMs || Date.now();
+      if (
+        targetMsg &&
+        targetMsg.createdAtMs > 0 &&
+        refTime - targetMsg.createdAtMs > DELETE_FOR_EVERYONE_WINDOW_MS
+      ) {
+        setChatNotice(
+          "Delete for everyone is only available within 1 hour of sending."
+        );
+        return;
+      }
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === target.id
+            ? {
+                ...m,
+                deletedForEveryone: true,
+                text: "",
+                fileName: undefined,
+                fileSizeLabel: undefined,
+                attachmentLabel: undefined,
+                voiceNoteLabel: undefined,
+                mediaUrl: null,
+                storagePath: null,
+                mapUrl: undefined,
+                staticMapUrl: null,
+              }
+            : m
+        )
+      );
 
       if (targetMsg) {
         const peerId =
@@ -1331,11 +1482,12 @@ export default function MessagesPage() {
             t.userId === peerId
               ? {
                   ...t,
-                  messageCount: Math.max(0, t.messageCount - 1),
-                  unreadCount:
-                    targetMsg.sender === "them" && !targetMsg.isReadByMe
-                      ? Math.max(0, t.unreadCount - 1)
-                      : t.unreadCount,
+                  previewText:
+                    t.lastMessageAt === targetMsg.createdAtMs
+                      ? targetMsg.sender === "me"
+                        ? "You: This message is deleted"
+                        : "This message is deleted"
+                      : t.previewText,
                 }
               : t
           )
@@ -1349,30 +1501,22 @@ export default function MessagesPage() {
       }
 
       if (!target.id.startsWith("msg-")) {
-        const { error: delErr } = await supabase
+        await supabase
           .from("messages")
-          .delete()
+          .update({
+            body: "",
+            file_name: null,
+            file_size_label: null,
+            file_kind: null,
+            voice_note_seconds: null,
+            storage_path: null,
+            media_url: null,
+            map_url: null,
+            static_map_url: null,
+            deleted_for_everyone: true,
+          })
           .eq("id", target.id);
-
-        if (delErr) {
-          await supabase
-            .from("messages")
-            .update({
-              body: "",
-              file_name: null,
-              file_size_label: null,
-              file_kind: null,
-              voice_note_seconds: null,
-              storage_path: null,
-              media_url: null,
-              map_url: null,
-              static_map_url: null,
-              deleted_for_everyone: true,
-            })
-            .eq("id", target.id);
-        }
       }
-      setChatNotice("Message permanently deleted for everyone.");
       return;
     }
 
@@ -1519,10 +1663,18 @@ export default function MessagesPage() {
     [messages, selectedMsgId]
   );
 
+  const canDeleteSelectedForEveryone = useMemo(() => {
+    if (!selectedMessage || selectedMessage.sender !== "me") return false;
+    if (selectedMessage.deletedForEveryone) return false;
+    if (!selectedMessage.createdAtMs) return true;
+    const refTime = nowMs || Date.now();
+    return refTime - selectedMessage.createdAtMs <= DELETE_FOR_EVERYONE_WINDOW_MS;
+  }, [selectedMessage, nowMs]);
+
   const deleteModalLabel = useMemo(() => {
     if (!pendingDelete) return "Delete this message?";
     if (pendingDelete.kind === "message_everyone") {
-      return "Permanently delete this message and file for everyone from POJAX?";
+      return "Delete this message for everyone? It will show 'This message is deleted'.";
     }
     if (pendingDelete.kind === "conversation") {
       return "Delete this entire conversation?";
@@ -1530,12 +1682,25 @@ export default function MessagesPage() {
     return "Delete this message for you?";
   }, [pendingDelete]);
 
+  const messageFontSizeClass =
+    appearance.fontSize === "sm"
+      ? "text-xs"
+      : appearance.fontSize === "lg"
+      ? "text-base"
+      : "text-sm";
+
   return (
-    <main className="min-h-screen bg-[#050914] text-white">
+    <main
+      style={{ backgroundColor: appearance.bgColor }}
+      className="min-h-screen text-white transition-colors"
+    >
       {!chatOpen ? (
         /* VIEW 1: PEOPLE LIST */
         <div className="mx-auto max-w-2xl pb-24">
-          <div className="sticky top-0 z-20 bg-[#050914]/95 backdrop-blur-md">
+          <div
+            style={{ backgroundColor: appearance.bgColor }}
+            className="sticky top-0 z-20 border-b border-slate-800/90"
+          >
             <div className="flex items-center justify-between px-4 py-3">
               <Link
                 href="/dashboard"
@@ -1545,24 +1710,37 @@ export default function MessagesPage() {
                 <span>Messages</span>
               </Link>
 
-              <Link
-                href="/settings"
-                title="Message & Account Settings"
-                aria-label="Open Settings"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  className="h-4 w-4"
-                  aria-hidden="true"
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPersonalSettingsOpen((prev) => !prev)}
+                  title="Personal Message Appearance"
+                  aria-label="Personal Message Appearance"
+                  className="flex h-10 items-center gap-1.5 rounded-full border border-slate-700 bg-[#0b1628] px-3.5 text-xs font-bold text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
                 >
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-                </svg>
-              </Link>
+                  <span>⚙</span>
+                  <span>Settings</span>
+                </button>
+
+                <Link
+                  href="/settings"
+                  title="Account Settings"
+                  aria-label="Account Settings"
+                  className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    className="h-4 w-4"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                  </svg>
+                </Link>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2 px-4 pb-3">
@@ -1603,9 +1781,125 @@ export default function MessagesPage() {
                   : ""}
               </button>
             </div>
-
-            <div className="border-b border-slate-800" />
           </div>
+
+          {personalSettingsOpen && (
+            <section className="mx-4 mt-3 space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-4 text-xs shadow-xl">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-black text-white">
+                    Personal Chat Settings
+                  </h2>
+                  <p className="text-[11px] text-[#94a3b8]">
+                    Applies only to your personal page (solid colors only, no
+                    photos).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPersonalSettingsOpen(false)}
+                  className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[11px] font-bold text-slate-300 hover:text-white"
+                >
+                  Done
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="font-bold text-slate-200">
+                  Personal Background Color
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {BG_COLOR_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() =>
+                        updatePersonalAppearance({ bgColor: opt.value })
+                      }
+                      className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${
+                        appearance.bgColor === opt.value
+                          ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
+                          : "border-slate-700 bg-[#050914] text-slate-300"
+                      }`}
+                    >
+                      <span
+                        style={{ backgroundColor: opt.value }}
+                        className="h-3.5 w-3.5 rounded-full border border-white/30"
+                      />
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="font-bold text-slate-200">Message Font Size</p>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      ["sm", "Small"],
+                      ["md", "Medium"],
+                      ["lg", "Large"],
+                    ] as Array<[PersonalChatAppearance["fontSize"], string]>
+                  ).map(([sizeKey, label]) => (
+                    <button
+                      key={sizeKey}
+                      type="button"
+                      onClick={() =>
+                        updatePersonalAppearance({ fontSize: sizeKey })
+                      }
+                      className={`rounded-xl border px-3 py-1.5 text-[11px] font-bold ${
+                        appearance.fontSize === sizeKey
+                          ? "border-[#06b6d4] bg-[#06b6d4] text-[#050914]"
+                          : "border-slate-700 bg-[#050914] text-slate-300"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="font-bold text-slate-200">Message Text Color</p>
+                <div className="flex flex-wrap gap-2">
+                  {TEXT_COLOR_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() =>
+                        updatePersonalAppearance({ textColor: opt.value })
+                      }
+                      className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${
+                        appearance.textColor === opt.value
+                          ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
+                          : "border-slate-700 bg-[#050914] text-slate-300"
+                      }`}
+                    >
+                      <span
+                        style={{ backgroundColor: opt.value }}
+                        className="h-3.5 w-3.5 rounded-full border border-black/30"
+                      />
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppearance(DEFAULT_APPEARANCE);
+                    saveAppearance(currentUserId, DEFAULT_APPEARANCE);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-[#050914] px-3 py-1 text-[11px] font-bold text-slate-300 hover:text-white"
+                >
+                  Reset to Default
+                </button>
+              </div>
+            </section>
+          )}
 
           {newMsgOpen && (
             <section className="space-y-3 border-b border-slate-800 bg-[#0b1628] px-4 py-3.5">
@@ -1775,6 +2069,7 @@ export default function MessagesPage() {
             onBack={() => {
               setChatOpen(false);
               setChatSettingsOpen(false);
+              setPersonalSettingsOpen(false);
               setSelectedMsgId(null);
               setEditingMsgId(null);
               setCallMode("none");
@@ -1798,7 +2093,7 @@ export default function MessagesPage() {
             <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
               <div className="flex items-center justify-between pb-1">
                 <span className="font-black text-white">
-                  Chat with {activeThread.name}
+                  Chat Settings — {activeThread.name}
                 </span>
                 <button
                   type="button"
@@ -1808,6 +2103,18 @@ export default function MessagesPage() {
                   Close
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setChatSettingsOpen(false);
+                  setPersonalSettingsOpen((prev) => !prev);
+                }}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
+              >
+                <span>Personal background, font size &amp; text color</span>
+                <span className="text-[11px] text-[#67e8f9]">Customize</span>
+              </button>
 
               <button
                 type="button"
@@ -1862,6 +2169,94 @@ export default function MessagesPage() {
             </div>
           )}
 
+          {personalSettingsOpen && (
+            <div className="mx-4 mt-2 shrink-0 space-y-2.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
+              <div className="flex items-center justify-between">
+                <span className="font-black text-white">
+                  Personal Appearance (Only You • Solid Colors)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPersonalSettingsOpen(false)}
+                  className="text-[11px] font-bold text-slate-400 hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {BG_COLOR_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() =>
+                      updatePersonalAppearance({ bgColor: opt.value })
+                    }
+                    className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                      appearance.bgColor === opt.value
+                        ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
+                        : "border-slate-700 bg-[#050914] text-slate-300"
+                    }`}
+                  >
+                    <span
+                      style={{ backgroundColor: opt.value }}
+                      className="h-3 w-3 rounded-full border border-white/30"
+                    />
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ["sm", "Small"],
+                    ["md", "Medium"],
+                    ["lg", "Large"],
+                  ] as Array<[PersonalChatAppearance["fontSize"], string]>
+                ).map(([sizeKey, label]) => (
+                  <button
+                    key={sizeKey}
+                    type="button"
+                    onClick={() =>
+                      updatePersonalAppearance({ fontSize: sizeKey })
+                    }
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                      appearance.fontSize === sizeKey
+                        ? "border-[#06b6d4] bg-[#06b6d4] text-[#050914]"
+                        : "border-slate-700 bg-[#050914] text-slate-300"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {TEXT_COLOR_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() =>
+                      updatePersonalAppearance({ textColor: opt.value })
+                    }
+                    className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                      appearance.textColor === opt.value
+                        ? "border-[#06b6d4] bg-slate-900 text-[#67e8f9]"
+                        : "border-slate-700 bg-[#050914] text-slate-300"
+                    }`}
+                  >
+                    <span
+                      style={{ backgroundColor: opt.value }}
+                      className="h-3 w-3 rounded-full border border-black/30"
+                    />
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {chatNotice && (
             <div className="mx-4 mt-2 flex shrink-0 items-center justify-between rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-1.5 text-[11px] text-[#67e8f9]">
               <span>{chatNotice}</span>
@@ -1890,14 +2285,64 @@ export default function MessagesPage() {
                 const isMe = msg.sender === "me";
                 const isSelected = selectedMsgId === msg.id;
                 const isEditing = editingMsgId === msg.id;
+
+                if (msg.deletedForEveryone) {
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col ${
+                        isMe ? "items-end" : "items-start"
+                      }`}
+                    >
+                      <div
+                        onPointerDown={() => startMessageLongPress(msg)}
+                        onPointerUp={cancelMessageLongPress}
+                        onPointerLeave={cancelMessageLongPress}
+                        onPointerCancel={cancelMessageLongPress}
+                        onClickCapture={handleMessageClickCapture}
+                        className={`max-w-[85%] select-none space-y-1 rounded-2xl border border-rose-500/70 bg-rose-950/75 px-3.5 py-2.5 text-rose-100 ${messageFontSizeClass} ${
+                          isSelected ? "ring-2 ring-rose-400" : ""
+                        }`}
+                      >
+                        <p className="font-bold">This message is deleted</p>
+                        <div className="flex items-center justify-end gap-2 pt-0.5 text-[10px] text-rose-200/80">
+                          <span>{msg.timeLabel}</span>
+                        </div>
+                      </div>
+
+                      {isSelected && (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-2 text-[11px] shadow-xl">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingDelete({
+                                kind: "message_me",
+                                id: msg.id,
+                              })
+                            }
+                            className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-rose-300 hover:bg-rose-950/50"
+                          >
+                            Delete for me
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedMsgId(null)}
+                            className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-slate-400 hover:text-white"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
                 const audioItem = isAudioMedia(msg);
                 const imageItem = isImageMedia(msg);
                 const videoItem = isVideoMedia(msg);
                 const visualMediaItem = imageItem || videoItem;
                 const isBlurredForReceiver =
-                  !isMe &&
-                  visualMediaItem &&
-                  !unlockedMediaIds.has(msg.id);
+                  !isMe && visualMediaItem && !unlockedMediaIds.has(msg.id);
                 const hasDownloadableMedia = Boolean(
                   msg.storagePath || msg.mediaUrl
                 );
@@ -1920,10 +2365,11 @@ export default function MessagesPage() {
                       onPointerLeave={cancelMessageLongPress}
                       onPointerCancel={cancelMessageLongPress}
                       onClickCapture={handleMessageClickCapture}
-                      className={`max-w-[85%] select-none space-y-2 rounded-2xl px-3.5 py-2.5 text-xs transition ${
+                      style={{ color: appearance.textColor }}
+                      className={`max-w-[85%] select-none space-y-2 rounded-2xl px-3.5 py-2.5 transition ${messageFontSizeClass} ${
                         isMe
-                          ? "bg-[#06b6d4] font-semibold text-[#050914]"
-                          : "bg-[#0b1628] text-white"
+                          ? "bg-[#0e4f63] font-semibold"
+                          : "bg-[#0b1628]"
                       } ${isSelected ? "ring-2 ring-[#67e8f9]" : ""}`}
                     >
                       {msg.marked && (
@@ -2082,7 +2528,7 @@ export default function MessagesPage() {
                           href={msg.mapUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-sm font-black underline"
+                          className="inline-flex items-center gap-1.5 font-black underline"
                         >
                           <span aria-hidden="true">📍</span>
                           <span>My location</span>
@@ -2090,9 +2536,7 @@ export default function MessagesPage() {
                       ) : (
                         !visualMediaItem &&
                         msg.text && (
-                          <p className="whitespace-pre-wrap text-sm">
-                            {msg.text}
-                          </p>
+                          <p className="whitespace-pre-wrap">{msg.text}</p>
                         )
                       )}
 
@@ -2129,7 +2573,7 @@ export default function MessagesPage() {
                           Delete for me
                         </button>
 
-                        {isMe && (
+                        {canDeleteSelectedForEveryone && (
                           <button
                             type="button"
                             onClick={() =>
@@ -2195,7 +2639,10 @@ export default function MessagesPage() {
             <div ref={bottomOfMessagesRef} />
           </section>
 
-          <div className="shrink-0 border-t border-slate-800 bg-[#050914] px-3 py-2.5">
+          <div
+            style={{ backgroundColor: appearance.bgColor }}
+            className="shrink-0 border-t border-slate-800 px-3 py-2.5"
+          >
             <MediaCallComposer
               recipientName={activeThread?.name || "User"}
               recipientCoords={activeThread?.coords ?? null}
