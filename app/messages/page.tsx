@@ -39,6 +39,7 @@ type PersistedChatMessage = {
   sender: "me" | "them";
   text: string;
   fileName?: string;
+  fileSizeLabel?: string;
   fileKind?: string;
   attachmentLabel?: string;
   voiceNoteLabel?: string;
@@ -49,7 +50,6 @@ type PersistedChatMessage = {
   timeLabel: string;
   createdAtMs: number;
   isReadByMe: boolean;
-  deletedForEveryone?: boolean;
   edited?: boolean;
   marked?: boolean;
   reported?: boolean;
@@ -128,8 +128,7 @@ function isAudioMedia(msg: PersistedChatMessage): boolean {
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
   return (
     msg.fileKind === "Music / Audio" ||
-    Boolean(msg.voiceNoteLabel) ||
-    /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/.test(name)
+    /\.(mp3|wav|ogg|m4a|aac|flac)$/.test(name)
   );
 }
 
@@ -141,6 +140,107 @@ function isImageMedia(msg: PersistedChatMessage): boolean {
 function isVideoMedia(msg: PersistedChatMessage): boolean {
   const name = (msg.fileName || msg.attachmentLabel || "").toLowerCase();
   return /\.(mp4|mov|webm)$/.test(name) && !msg.voiceNoteLabel;
+}
+
+function formatAudioDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+function InlineAudioPlayer({
+  src,
+  onLoadSrc,
+  loadLabel = "Play",
+}: {
+  src?: string | null;
+  onLoadSrc?: () => void;
+  loadLabel?: string;
+}) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  if (!src) {
+    return onLoadSrc ? (
+      <button
+        type="button"
+        onClick={onLoadSrc}
+        className="inline-flex items-center gap-1.5 rounded-xl bg-black/25 px-3 py-1.5 text-xs font-black underline"
+      >
+        <span>▶</span>
+        <span>{loadLabel}</span>
+      </button>
+    ) : null;
+  }
+
+  function togglePlay() {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      void el.play();
+    } else {
+      el.pause();
+    }
+  }
+
+  function handleSeek(e: React.ChangeEvent<HTMLInputElement>) {
+    const el = audioRef.current;
+    const nextSec = Number(e.target.value);
+    setCurrentTime(nextSec);
+    if (el && Number.isFinite(nextSec)) {
+      el.currentTime = nextSec;
+    }
+  }
+
+  const maxSec = duration > 0 ? duration : Math.max(currentTime, 1);
+
+  return (
+    <div className="flex items-center gap-2 rounded-xl bg-black/25 px-2.5 py-2">
+      <audio
+        ref={audioRef}
+        preload="metadata"
+        src={src}
+        onLoadedMetadata={() =>
+          setDuration(audioRef.current?.duration || 0)
+        }
+        onTimeUpdate={() =>
+          setCurrentTime(audioRef.current?.currentTime || 0)
+        }
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        className="hidden"
+      />
+
+      <button
+        type="button"
+        onClick={togglePlay}
+        aria-label={playing ? "Pause audio" : "Play audio"}
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-black/40 text-xs font-black text-white"
+      >
+        {playing ? "❚❚" : "▶"}
+      </button>
+
+      <input
+        type="range"
+        min={0}
+        max={maxSec}
+        step={0.1}
+        value={Math.min(currentTime, maxSec)}
+        onChange={handleSeek}
+        aria-label="Audio progress"
+        className="h-1.5 min-w-0 flex-1 cursor-pointer accent-white"
+      />
+
+      <span className="shrink-0 text-[10px] font-bold tabular-nums opacity-90">
+        {formatAudioDuration(currentTime)} / {formatAudioDuration(duration)}
+      </span>
+    </div>
+  );
 }
 
 function formatLoginPresence(
@@ -165,7 +265,12 @@ function normalizeMessageRow(
   authedId: string,
   fallbackId: string,
   readMap: Record<string, number>
-): PersistedChatMessage {
+): PersistedChatMessage | null {
+  const isDeletedForEveryone = Boolean(
+    row.deleted_for_everyone ?? row.is_deleted_for_everyone ?? false
+  );
+  if (isDeletedForEveryone) return null;
+
   const senderId = String(
     row.sender_id || row.from_user_id || row.user_id || ""
   );
@@ -229,10 +334,6 @@ function normalizeMessageRow(
       })
     : "Now";
 
-  const isDeletedForEveryone = Boolean(
-    row.deleted_for_everyone ?? row.is_deleted_for_everyone ?? false
-  );
-
   const isMe = senderId === authedId;
   const dbReadAt = parseTimestampMs(row.read_at);
   const dbIsRead = Boolean(row.is_read ?? false) || dbReadAt > 0;
@@ -240,7 +341,6 @@ function normalizeMessageRow(
   const isReadByMe =
     isMe ||
     dbIsRead ||
-    isDeletedForEveryone ||
     (localReadUntil > 0 && (createdAtMs === 0 || createdAtMs <= localReadUntil));
 
   return {
@@ -248,26 +348,23 @@ function normalizeMessageRow(
     senderId,
     recipientId,
     sender: isMe ? "me" : "them",
-    text: isDeletedForEveryone ? "" : body,
-    fileName: isDeletedForEveryone ? undefined : rawFileName,
-    fileKind: isDeletedForEveryone ? undefined : rawFileKind,
-    attachmentLabel: isDeletedForEveryone ? undefined : attachmentLabel,
-    voiceNoteLabel: isDeletedForEveryone ? undefined : voiceNoteLabel,
+    text: body,
+    fileName: rawFileName,
+    fileSizeLabel: rawFileSize || undefined,
+    fileKind: rawFileKind,
+    attachmentLabel,
+    voiceNoteLabel,
     mediaUrl: null,
-    storagePath: isDeletedForEveryone ? null : storagePath,
-    mapUrl: isDeletedForEveryone ? undefined : mapUrl,
-    staticMapUrl: isDeletedForEveryone ? null : staticMapUrl,
+    storagePath,
+    mapUrl,
+    staticMapUrl,
     timeLabel,
     createdAtMs,
     isReadByMe,
-    deletedForEveryone: isDeletedForEveryone,
   };
 }
 
 function buildPreviewFromMessage(msg: PersistedChatMessage): string {
-  if (msg.deletedForEveryone) {
-    return msg.sender === "me" ? "You: Message deleted" : "Message deleted";
-  }
   const content =
     msg.voiceNoteLabel ||
     msg.attachmentLabel ||
@@ -331,7 +428,6 @@ export default function MessagesPage() {
       const paths = Array.from(
         new Set(
           items
-            .filter((m) => !m.deletedForEveryone)
             .map((m) => m.storagePath)
             .filter((p): p is string => Boolean(p && p.trim()))
         )
@@ -558,6 +654,7 @@ export default function MessagesPage() {
                 readMap
               )
             )
+            .filter((m): m is PersistedChatMessage => m !== null)
             .filter(
               (m) =>
                 Boolean(m.id) &&
@@ -632,6 +729,7 @@ export default function MessagesPage() {
           );
 
           if (
+            !normalized ||
             !normalized.id ||
             !normalized.senderId ||
             normalized.recipientId !== currentUserId
@@ -696,11 +794,28 @@ export default function MessagesPage() {
           const updatedId = String(nextRow.id || "");
           if (!updatedId) return;
 
+          const senderId = String(
+            nextRow.sender_id || nextRow.from_user_id || nextRow.user_id || ""
+          );
+          const recipientId = String(
+            nextRow.recipient_id || nextRow.receiver_id || nextRow.to_user_id || ""
+          );
+          if (senderId !== currentUserId && recipientId !== currentUserId) {
+            return;
+          }
+
           const isDeletedForEveryone = Boolean(
             nextRow.deleted_for_everyone ??
               nextRow.is_deleted_for_everyone ??
               false
           );
+
+          if (isDeletedForEveryone) {
+            setSelectedMsgId((curr) => (curr === updatedId ? null : curr));
+            setMessages((prev) => prev.filter((m) => m.id !== updatedId));
+            return;
+          }
+
           const nextBody =
             typeof nextRow.body === "string"
               ? nextRow.body
@@ -711,22 +826,6 @@ export default function MessagesPage() {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== updatedId) return m;
-              if (isDeletedForEveryone) {
-                return {
-                  ...m,
-                  text: "",
-                  fileName: undefined,
-                  fileKind: undefined,
-                  attachmentLabel: undefined,
-                  voiceNoteLabel: undefined,
-                  mediaUrl: null,
-                  storagePath: null,
-                  mapUrl: undefined,
-                  staticMapUrl: null,
-                  isReadByMe: true,
-                  deletedForEveryone: true,
-                };
-              }
               return {
                 ...m,
                 text: nextBody !== undefined ? nextBody : m.text,
@@ -748,6 +847,7 @@ export default function MessagesPage() {
           const deletedId = String(oldRow.id || "");
           if (!deletedId) return;
 
+          setSelectedMsgId((curr) => (curr === deletedId ? null : curr));
           setMessages((prev) => prev.filter((m) => m.id !== deletedId));
         }
       )
@@ -917,7 +1017,7 @@ export default function MessagesPage() {
   }
 
   async function refreshMessageSignedUrl(msg: PersistedChatMessage) {
-    if (!msg.storagePath || msg.deletedForEveryone) return;
+    if (!msg.storagePath) return;
     const freshUrl = await createSignedUrlForPath(msg.storagePath);
     if (!freshUrl) return;
     setMessages((prev) =>
@@ -927,17 +1027,19 @@ export default function MessagesPage() {
 
   async function handleDownloadMessageMedia(msg: PersistedChatMessage) {
     setSelectedMsgId(null);
-    if (!msg.storagePath || msg.deletedForEveryone) return;
-    const url = msg.mediaUrl || (await createSignedUrlForPath(msg.storagePath));
+    const url =
+      msg.mediaUrl ||
+      (msg.storagePath ? await createSignedUrlForPath(msg.storagePath) : null);
     if (!url) return;
 
+    const fallbackName = msg.fileName || "attachment";
     try {
       const response = await fetch(url);
       const blob = await response.blob();
       const objectUrl = window.URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = objectUrl;
-      link.download = msg.fileName || "attachment";
+      link.download = fallbackName;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -945,7 +1047,7 @@ export default function MessagesPage() {
     } catch {
       const link = document.createElement("a");
       link.href = url;
-      link.download = msg.fileName || "attachment";
+      link.download = fallbackName;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -1026,9 +1128,9 @@ export default function MessagesPage() {
         ? `Voice Note (${draft.voiceNoteSeconds}s / 59s max)`
         : undefined;
     const attachmentLabel = draft.fileName
-      ? `${draft.fileKind || "File"}: ${draft.fileName} (${
-          draft.fileSizeLabel || ""
-        })`
+      ? `${draft.fileKind || "File"}: ${draft.fileName}${
+          draft.fileSizeLabel ? ` (${draft.fileSizeLabel})` : ""
+        }`
       : undefined;
 
     const hasMediaToUpload = Boolean(draft.fileBlob || draft.voiceNoteBlob);
@@ -1056,6 +1158,7 @@ export default function MessagesPage() {
       sender: "me",
       text: draft.text,
       fileName: draft.fileName,
+      fileSizeLabel: draft.fileSizeLabel,
       fileKind: draft.fileKind,
       attachmentLabel,
       voiceNoteLabel,
@@ -1118,7 +1221,7 @@ export default function MessagesPage() {
   }
 
   function startMessageLongPress(msg: PersistedChatMessage) {
-    if (msg.deletedForEveryone || editingMsgId === msg.id) return;
+    if (editingMsgId === msg.id) return;
     longPressTriggeredRef.current = false;
     if (longPressTimerRef.current !== null) {
       window.clearTimeout(longPressTimerRef.current);
@@ -1189,26 +1292,28 @@ export default function MessagesPage() {
 
     if (target.kind === "message_everyone") {
       const targetMsg = messages.find((m) => m.id === target.id);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === target.id
-            ? {
-                ...m,
-                text: "",
-                fileName: undefined,
-                fileKind: undefined,
-                attachmentLabel: undefined,
-                voiceNoteLabel: undefined,
-                mediaUrl: null,
-                storagePath: null,
-                mapUrl: undefined,
-                staticMapUrl: null,
-                isReadByMe: true,
-                deletedForEveryone: true,
-              }
-            : m
-        )
-      );
+      setMessages((prev) => prev.filter((m) => m.id !== target.id));
+
+      if (targetMsg) {
+        const peerId =
+          targetMsg.sender === "me"
+            ? targetMsg.recipientId
+            : targetMsg.senderId;
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.userId === peerId
+              ? {
+                  ...t,
+                  messageCount: Math.max(0, t.messageCount - 1),
+                  unreadCount:
+                    targetMsg.sender === "them" && !targetMsg.isReadByMe
+                      ? Math.max(0, t.unreadCount - 1)
+                      : t.unreadCount,
+                }
+              : t
+          )
+        );
+      }
 
       if (targetMsg?.storagePath) {
         await supabase.storage
@@ -1217,15 +1322,25 @@ export default function MessagesPage() {
       }
 
       if (!target.id.startsWith("msg-")) {
-        await supabase
+        const { error: updateErr } = await supabase
           .from("messages")
           .update({
             body: "",
-            deleted_for_everyone: true,
+            file_name: null,
+            file_size_label: null,
+            file_kind: null,
+            voice_note_seconds: null,
             storage_path: null,
             media_url: null,
+            map_url: null,
+            static_map_url: null,
+            deleted_for_everyone: true,
           })
           .eq("id", target.id);
+
+        if (updateErr) {
+          await supabase.from("messages").delete().eq("id", target.id);
+        }
       }
       return;
     }
@@ -1376,7 +1491,7 @@ export default function MessagesPage() {
   const deleteModalLabel = useMemo(() => {
     if (!pendingDelete) return "Delete this message?";
     if (pendingDelete.kind === "message_everyone") {
-      return "Delete this message for everyone? Both sides will see an official deleted notice.";
+      return "Delete this message for everyone? It will be removed for both you and the other person.";
     }
     if (pendingDelete.kind === "conversation") {
       return "Delete this entire conversation?";
@@ -1747,6 +1862,14 @@ export default function MessagesPage() {
                 const audioItem = isAudioMedia(msg);
                 const imageItem = isImageMedia(msg);
                 const videoItem = isVideoMedia(msg);
+                const hasDownloadableMedia = Boolean(
+                  msg.storagePath || msg.mediaUrl
+                );
+                const fileTitle = msg.fileName
+                  ? `${msg.fileName}${
+                      msg.fileSizeLabel ? ` (${msg.fileSizeLabel})` : ""
+                    }`
+                  : msg.attachmentLabel;
 
                 return (
                   <div
@@ -1762,164 +1885,154 @@ export default function MessagesPage() {
                       onPointerCancel={cancelMessageLongPress}
                       onClickCapture={handleMessageClickCapture}
                       className={`max-w-[85%] select-none space-y-2 rounded-2xl px-3.5 py-2.5 text-xs transition ${
-                        msg.deletedForEveryone
-                          ? "rounded-xl border border-rose-500/40 bg-[#0b1628] text-rose-400"
-                          : isMe
+                        isMe
                           ? "bg-[#06b6d4] font-semibold text-[#050914]"
                           : "bg-[#0b1628] text-white"
                       } ${isSelected ? "ring-2 ring-[#67e8f9]" : ""}`}
                     >
-                      {msg.deletedForEveryone ? (
-                        <div className="flex items-center gap-2 py-0.5">
-                          <span className="rounded border border-rose-500/50 bg-rose-950/60 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-rose-400">
-                            Official Notice
-                          </span>
-                          <span className="font-bold text-rose-400">
-                            This message was deleted
-                          </span>
-                        </div>
-                      ) : (
-                        <>
-                          {msg.marked && (
-                            <p className="text-[10px] font-black uppercase tracking-wider text-amber-300">
-                              Marked
-                            </p>
-                          )}
-                          {msg.reported && (
-                            <p className="text-[10px] font-black uppercase tracking-wider text-rose-300">
-                              Reported
-                            </p>
-                          )}
+                      {msg.marked && (
+                        <p className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                          Marked
+                        </p>
+                      )}
+                      {msg.reported && (
+                        <p className="text-[10px] font-black uppercase tracking-wider text-rose-300">
+                          Reported
+                        </p>
+                      )}
 
-                          {msg.voiceNoteLabel && (
-                            <div className="space-y-1.5">
-                              <p className="font-black">{msg.voiceNoteLabel}</p>
-                              {msg.mediaUrl ? (
-                                <audio
-                                  controls
-                                  preload="metadata"
-                                  src={msg.mediaUrl}
-                                  className="h-8 w-56 max-w-full"
-                                />
-                              ) : msg.storagePath ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void refreshMessageSignedUrl(msg)
-                                  }
-                                  className="text-xs font-black underline"
-                                >
-                                  Play voice note
-                                </button>
-                              ) : null}
-                            </div>
-                          )}
-
-                          {!msg.voiceNoteLabel && msg.attachmentLabel && (
-                            <div className="space-y-1.5">
-                              <p className="break-all font-bold">
-                                {msg.attachmentLabel}
-                              </p>
-                              {audioItem &&
-                                (msg.mediaUrl ? (
-                                  <audio
-                                    controls
-                                    preload="metadata"
-                                    src={msg.mediaUrl}
-                                    className="h-8 w-56 max-w-full"
-                                  />
-                                ) : msg.storagePath ? (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void refreshMessageSignedUrl(msg)
-                                    }
-                                    className="text-xs font-black underline"
-                                  >
-                                    Play music
-                                  </button>
-                                ) : null)}
-                              {imageItem && msg.mediaUrl && (
-                                <img
-                                  src={msg.mediaUrl}
-                                  alt={msg.fileName || "Attached image"}
-                                  className="max-h-48 w-full rounded-xl object-cover"
-                                />
-                              )}
-                              {videoItem && msg.mediaUrl && (
-                                <video
-                                  controls
-                                  preload="metadata"
-                                  src={msg.mediaUrl}
-                                  className="max-h-48 w-full rounded-xl bg-black"
-                                />
-                              )}
-                            </div>
-                          )}
-
-                          {isEditing ? (
-                            <div className="space-y-2">
-                              <input
-                                type="text"
-                                value={editDraftText}
-                                onChange={(e) =>
-                                  setEditDraftText(e.target.value)
+                      {msg.voiceNoteLabel && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="font-black">🎤 {msg.voiceNoteLabel}</p>
+                            {hasDownloadableMedia && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDownloadMessageMedia(msg)
                                 }
-                                className="w-full rounded-lg border border-slate-600 bg-[#050914] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#06b6d4]"
-                              />
-                              <div className="flex items-center gap-2 text-[11px]">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleSaveEditedMessage(msg.id)
-                                  }
-                                  className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-[#67e8f9]"
-                                >
-                                  Save
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingMsgId(null);
-                                    setEditDraftText("");
-                                  }}
-                                  className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-slate-300"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            </div>
-                          ) : msg.mapUrl ? (
-                            <a
-                              href={msg.mapUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 text-sm font-black underline"
-                            >
-                              <span aria-hidden="true">📍</span>
-                              <span>My location</span>
-                            </a>
-                          ) : (
-                            msg.text && (
-                              <p className="whitespace-pre-wrap text-sm">
-                                {msg.text}
-                              </p>
-                            )
+                                title="Download voice note"
+                                aria-label="Download voice note"
+                                className="rounded-lg bg-black/25 px-2 py-0.5 text-[10px] font-black"
+                              >
+                                ↓ Download
+                              </button>
+                            )}
+                          </div>
+                          <InlineAudioPlayer
+                            src={msg.mediaUrl}
+                            onLoadSrc={() => void refreshMessageSignedUrl(msg)}
+                            loadLabel="Play voice note"
+                          />
+                        </div>
+                      )}
+
+                      {!msg.voiceNoteLabel && msg.attachmentLabel && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="break-all font-bold">
+                              {audioItem ? `🎵 ${fileTitle}` : fileTitle}
+                            </p>
+                            {hasDownloadableMedia && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDownloadMessageMedia(msg)
+                                }
+                                title={`Download ${msg.fileName || "file"}`}
+                                aria-label={`Download ${msg.fileName || "file"}`}
+                                className="shrink-0 rounded-lg bg-black/25 px-2 py-0.5 text-[10px] font-black"
+                              >
+                                ↓ Download
+                              </button>
+                            )}
+                          </div>
+
+                          {audioItem && (
+                            <InlineAudioPlayer
+                              src={msg.mediaUrl}
+                              onLoadSrc={() =>
+                                void refreshMessageSignedUrl(msg)
+                              }
+                              loadLabel="Play music"
+                            />
                           )}
-                        </>
+
+                          {imageItem && msg.mediaUrl && (
+                            <img
+                              src={msg.mediaUrl}
+                              alt={msg.fileName || "Attached image"}
+                              className="max-h-48 w-full rounded-xl object-cover"
+                            />
+                          )}
+
+                          {videoItem && msg.mediaUrl && (
+                            <video
+                              controls
+                              preload="metadata"
+                              src={msg.mediaUrl}
+                              className="max-h-48 w-full rounded-xl bg-black"
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      {isEditing ? (
+                        <div className="space-y-2">
+                          <input
+                            type="text"
+                            value={editDraftText}
+                            onChange={(e) => setEditDraftText(e.target.value)}
+                            className="w-full rounded-lg border border-slate-600 bg-[#050914] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#06b6d4]"
+                          />
+                          <div className="flex items-center gap-2 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveEditedMessage(msg.id)}
+                              className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-[#67e8f9]"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsgId(null);
+                                setEditDraftText("");
+                              }}
+                              className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-slate-300"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : msg.mapUrl ? (
+                        <a
+                          href={msg.mapUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-sm font-black underline"
+                        >
+                          <span aria-hidden="true">📍</span>
+                          <span>My location</span>
+                        </a>
+                      ) : (
+                        !(imageItem || videoItem) &&
+                        msg.text && (
+                          <p className="whitespace-pre-wrap text-sm">
+                            {msg.text}
+                          </p>
+                        )
                       )}
 
                       <div className="flex items-center justify-end gap-2 pt-0.5 text-[10px] opacity-80">
-                        {msg.edited && !msg.deletedForEveryone && (
-                          <span>Edited</span>
-                        )}
+                        {msg.edited && <span>Edited</span>}
                         <span>{msg.timeLabel}</span>
                       </div>
                     </div>
 
-                    {isSelected && !msg.deletedForEveryone && (
+                    {isSelected && (
                       <div className="mt-1.5 flex flex-wrap gap-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-2 text-[11px] shadow-xl">
-                        {(msg.storagePath || msg.mediaUrl) && (
+                        {hasDownloadableMedia && (
                           <button
                             type="button"
                             onClick={() => void handleDownloadMessageMedia(msg)}
@@ -1957,19 +2070,23 @@ export default function MessagesPage() {
                           </button>
                         )}
 
-                        {isMe && msg.text && !msg.mapUrl && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingMsgId(msg.id);
-                              setEditDraftText(msg.text);
-                              setSelectedMsgId(null);
-                            }}
-                            className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-[#67e8f9] hover:bg-slate-900"
-                          >
-                            Edit
-                          </button>
-                        )}
+                        {isMe &&
+                          msg.text &&
+                          !msg.mapUrl &&
+                          !imageItem &&
+                          !videoItem && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsgId(msg.id);
+                                setEditDraftText(msg.text);
+                                setSelectedMsgId(null);
+                              }}
+                              className="rounded-lg bg-[#050914] px-2.5 py-1 font-bold text-[#67e8f9] hover:bg-slate-900"
+                            >
+                              Edit
+                            </button>
+                          )}
 
                         <button
                           type="button"
@@ -2020,7 +2137,7 @@ export default function MessagesPage() {
         </div>
       )}
 
-      {selectedMessage && !selectedMessage.deletedForEveryone ? null : null}
+      {selectedMessage ? null : null}
 
       <ConfirmDeleteModal
         open={Boolean(pendingDelete)}
