@@ -24,6 +24,7 @@ type UserThread = {
   lastMessageAt: number;
   unreadCount: number;
   messageCount: number;
+  myReplyCount: number;
   starred: boolean;
   blocked: boolean;
   restricted: boolean;
@@ -50,6 +51,7 @@ type PersistedChatMessage = {
   timeLabel: string;
   createdAtMs: number;
   isReadByMe: boolean;
+  isReadByPeer: boolean;
   deletedForEveryone?: boolean;
   edited?: boolean;
   marked?: boolean;
@@ -70,12 +72,26 @@ type DeleteTarget =
   | { kind: "conversation"; userId: string }
   | null;
 
+type BlockPromptTarget = {
+  userId: string;
+  name: string;
+} | null;
+
+type ChatRequestState = {
+  id?: string;
+  senderId: string;
+  recipientId: string;
+  status: "pending" | "accepted" | "declined";
+  initialMessage?: string;
+};
+
 const STORAGE_BUCKET = "message-media";
 const SIGNED_URL_TTL_SECONDS = 900;
 const LONG_PRESS_MS = 350;
 const ONLINE_WINDOW_MS = 3 * 60 * 1000;
 const DELETE_FOR_EVERYONE_WINDOW_MS = 60 * 60 * 1000;
 const DISAPPEAR_24H_MS = 24 * 60 * 60 * 1000;
+const REQUIRED_REPLIES_FOR_EVERYONE_ACCESS = 3;
 
 const DEFAULT_APPEARANCE: PersonalChatAppearance = {
   bgColor: "#050914",
@@ -107,12 +123,52 @@ function getDisappearing24hStorageKey(userId: string | null): string {
   return `pojax-disappearing-24h-${userId || "guest"}`;
 }
 
-function getMessagesPinStorageKey(userId: string | null): string {
+function getPinSecurityStorageKey(userId: string | null): string {
+  return `pojax-messages-pin-security-${userId || "guest"}`;
+}
+
+function getLegacyPinStorageKey(userId: string | null): string {
   return `pojax-messages-pin-${userId || "guest"}`;
 }
 
 function getMessagesUnlockedSessionKey(userId: string | null): string {
   return `pojax-messages-pin-unlocked-${userId || "guest"}`;
+}
+
+function getReadReceiptsStorageKey(userId: string | null): string {
+  return `pojax-read-receipts-${userId || "guest"}`;
+}
+
+async function hashPinCandidate(raw: string): Promise<string> {
+  const normalized = raw.trim().toLowerCase();
+  if (typeof window !== "undefined" && window.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(normalized);
+    const digest = await window.crypto.subtle.digest("SHA-256", encoded);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return `plain:${normalized}`;
+}
+
+function loadSavedPinHash(userId: string | null): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const secRaw = window.localStorage.getItem(getPinSecurityStorageKey(userId));
+    if (secRaw) {
+      const parsed = JSON.parse(secRaw) as { pinHash?: string };
+      if (typeof parsed.pinHash === "string" && parsed.pinHash.length > 0) {
+        return parsed.pinHash;
+      }
+    }
+    const legacy = window.localStorage.getItem(getLegacyPinStorageKey(userId));
+    if (legacy && /^\d{6}$/.test(legacy)) {
+      return `legacy:${legacy}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function loadAppearance(userId: string | null): PersonalChatAppearance {
@@ -145,6 +201,17 @@ function loadActiveStatusEnabled(userId: string | null): boolean {
   if (typeof window === "undefined") return true;
   try {
     const raw = window.localStorage.getItem(getActiveStatusStorageKey(userId));
+    if (raw === null) return true;
+    return raw === "true";
+  } catch {
+    return true;
+  }
+}
+
+function loadReadReceiptsEnabled(userId: string | null): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = window.localStorage.getItem(getReadReceiptsStorageKey(userId));
     if (raw === null) return true;
     return raw === "true";
   } catch {
@@ -187,17 +254,6 @@ function loadDisappearing24hEnabled(userId: string | null): boolean {
     );
   } catch {
     return false;
-  }
-}
-
-function loadSavedPin(userId: string | null): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(getMessagesPinStorageKey(userId));
-    if (raw && /^\d{6}$/.test(raw)) return raw;
-    return null;
-  } catch {
-    return null;
   }
 }
 
@@ -256,14 +312,10 @@ function saveReadMap(userId: string | null, map: Record<string, number>) {
 }
 
 function parsePrivacyMode(raw: unknown): MessagePrivacyMode {
-  if (
-    raw === "everyone" ||
-    raw === "followers_or_following" ||
-    raw === "nobody"
-  ) {
+  if (raw === "everyone" || raw === "followers_or_following") {
     return raw;
   }
-  return "everyone";
+  return "followers_or_following";
 }
 
 function parseTimestampMs(raw: unknown): number {
@@ -533,6 +585,7 @@ function normalizeMessageRow(
     timeLabel,
     createdAtMs,
     isReadByMe,
+    isReadByPeer: isMe ? dbIsRead : false,
     deletedForEveryone: isDeletedForEveryone,
   };
 }
@@ -555,10 +608,21 @@ function buildPreviewFromMessage(msg: PersistedChatMessage): string {
 export default function MessagesPage() {
   const [supabase] = useState(() => createClient());
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [connectedUserIds, setConnectedUserIds] = useState<Set<string>>(
+  const [messagePrivacy, setMessagePrivacy] = useState<MessagePrivacyMode>(
+    "followers_or_following"
+  );
+  const [followingIds, setFollowingIds] = useState<Set<string>>(() => new Set());
+  const [followerIds, setFollowerIds] = useState<Set<string>>(() => new Set());
+  const [requestsByPeerId, setRequestsByPeerId] = useState<
+    Record<string, ChatRequestState>
+  >({});
+  const [requestDraftText, setRequestDraftText] = useState("");
+  const [submittingRequest, setSubmittingRequest] = useState(false);
+
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(
     () => new Set()
   );
-  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(
+  const [typingUserIds, setTypingUserIds] = useState<Set<string>>(
     () => new Set()
   );
   const [threads, setThreads] = useState<UserThread[]>([]);
@@ -575,8 +639,10 @@ export default function MessagesPage() {
   const [appearance, setAppearance] =
     useState<PersonalChatAppearance>(DEFAULT_APPEARANCE);
   const [activeStatusEnabled, setActiveStatusEnabled] = useState(true);
+  const [readReceiptsEnabled, setReadReceiptsEnabled] = useState(true);
   const [disappearing24hEnabled, setDisappearing24hEnabled] = useState(false);
-  const [savedPin, setSavedPin] = useState<string | null>(null);
+
+  const [savedPinHash, setSavedPinHash] = useState<string | null>(null);
   const [pinUnlocked, setPinUnlocked] = useState(true);
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
@@ -584,6 +650,8 @@ export default function MessagesPage() {
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<DeleteTarget>(null);
+  const [blockPromptTarget, setBlockPromptTarget] =
+    useState<BlockPromptTarget>(null);
 
   const [newMsgOpen, setNewMsgOpen] = useState(false);
   const [newMsgQuery, setNewMsgQuery] = useState("");
@@ -602,6 +670,9 @@ export default function MessagesPage() {
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
   const bottomOfMessagesRef = useRef<HTMLDivElement | null>(null);
+  const presenceChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(
+    null
+  );
 
   const purgeExpired24hMessages = useCallback(
     async (items: PersistedChatMessage[], authedId: string | null) => {
@@ -718,31 +789,44 @@ export default function MessagesPage() {
   useEffect(() => {
     if (!currentUserId || !activeStatusEnabled) {
       setOnlineUserIds(new Set());
+      setTypingUserIds(new Set());
       return;
     }
 
     const presenceChannel = supabase.channel("pojax-online-presence", {
       config: { presence: { key: currentUserId } },
     });
+    presenceChannelRef.current = presenceChannel;
 
-    const syncOnlineUsers = () => {
+    const syncPresenceAndTyping = () => {
       const state = presenceChannel.presenceState() as Record<
         string,
-        Array<{ user_id?: string; online_at?: string }>
+        Array<{
+          user_id?: string;
+          online_at?: string;
+          typing?: boolean;
+          typing_to?: string | null;
+        }>
       >;
       const activeIds = new Set<string>();
+      const activeTypers = new Set<string>();
       const loginUpdates = new Map<string, number>();
 
       for (const [key, metas] of Object.entries(state)) {
-        const uid = String(metas?.[0]?.user_id || key || "").trim();
-        if (uid) {
-          activeIds.add(uid);
-          const loginTs = parseTimestampMs(metas?.[0]?.online_at);
-          if (loginTs > 0) loginUpdates.set(uid, loginTs);
+        const meta = metas?.[0];
+        const uid = String(meta?.user_id || key || "").trim();
+        if (!uid) continue;
+        activeIds.add(uid);
+        const loginTs = parseTimestampMs(meta?.online_at);
+        if (loginTs > 0) loginUpdates.set(uid, loginTs);
+        if (meta?.typing) {
+          activeTypers.add(uid);
         }
       }
 
       setOnlineUserIds(activeIds);
+      setTypingUserIds(activeTypers);
+
       if (loginUpdates.size > 0) {
         setThreads((prev) =>
           prev.map((t) => {
@@ -759,9 +843,9 @@ export default function MessagesPage() {
     };
 
     presenceChannel
-      .on("presence", { event: "sync" }, syncOnlineUsers)
-      .on("presence", { event: "join" }, syncOnlineUsers)
-      .on("presence", { event: "leave" }, syncOnlineUsers)
+      .on("presence", { event: "sync" }, syncPresenceAndTyping)
+      .on("presence", { event: "join" }, syncPresenceAndTyping)
+      .on("presence", { event: "leave" }, syncPresenceAndTyping)
       .on(
         "postgres_changes",
         {
@@ -772,7 +856,13 @@ export default function MessagesPage() {
         (payload) => {
           const row = payload.new as Record<string, unknown>;
           const uid = String(row.user_id || row.id || "").trim();
-          if (!uid || uid === currentUserId) return;
+          if (!uid) return;
+
+          if (uid === currentUserId && "message_privacy" in row) {
+            setMessagePrivacy(parsePrivacyMode(row.message_privacy));
+            return;
+          }
+
           const dbOnline = Boolean(row.is_online ?? row.online ?? false);
           const seenAt =
             parseTimestampMs(row.last_seen_at) ||
@@ -799,6 +889,8 @@ export default function MessagesPage() {
           await presenceChannel.track({
             user_id: currentUserId,
             online_at: new Date().toISOString(),
+            typing: false,
+            typing_to: null,
           });
           await supabase
             .from("member_public_profiles")
@@ -811,6 +903,7 @@ export default function MessagesPage() {
       });
 
     return () => {
+      presenceChannelRef.current = null;
       void supabase.removeChannel(presenceChannel);
     };
   }, [supabase, currentUserId, activeStatusEnabled]);
@@ -844,14 +937,15 @@ export default function MessagesPage() {
         setAppearance(loadAppearance(authedId));
         const statusOn = loadActiveStatusEnabled(authedId);
         setActiveStatusEnabled(statusOn);
+        setReadReceiptsEnabled(loadReadReceiptsEnabled(authedId));
         const disappearOn = loadDisappearing24hEnabled(authedId);
         setDisappearing24hEnabled(disappearOn);
         const blockedList = loadBlockedUserIds(authedId);
         const blockedSet = new Set(blockedList);
 
-        const existingPin = loadSavedPin(authedId);
-        setSavedPin(existingPin);
-        if (existingPin) {
+        const existingHash = loadSavedPinHash(authedId);
+        setSavedPinHash(existingHash);
+        if (existingHash) {
           setPinUnlocked(loadUnlockedForSession(authedId));
         } else {
           setPinUnlocked(true);
@@ -859,22 +953,76 @@ export default function MessagesPage() {
 
         const readMap = loadReadMap(authedId);
 
+        const nextFollowing = new Set<string>();
+        const nextFollowers = new Set<string>();
+
         if (authedId) {
+          const { data: myProfile } = await supabase
+            .from("member_public_profiles")
+            .select("message_privacy")
+            .eq("user_id", authedId)
+            .maybeSingle();
+
+          if (active && myProfile && "message_privacy" in myProfile) {
+            setMessagePrivacy(
+              parsePrivacyMode(
+                (myProfile as Record<string, unknown>).message_privacy
+              )
+            );
+          }
+
           const { data: followRows } = await supabase
             .from("follows")
             .select("follower_id, following_id")
             .or(`follower_id.eq.${authedId},following_id.eq.${authedId}`);
 
           if (active && Array.isArray(followRows)) {
-            const linked = new Set<string>();
             for (const f of followRows) {
               const row = f as Record<string, unknown>;
               const follower = String(row.follower_id || "");
               const following = String(row.following_id || "");
-              if (follower && follower !== authedId) linked.add(follower);
-              if (following && following !== authedId) linked.add(following);
+              if (follower === authedId && following && following !== authedId) {
+                nextFollowing.add(following);
+              }
+              if (following === authedId && follower && follower !== authedId) {
+                nextFollowers.add(follower);
+              }
             }
-            setConnectedUserIds(linked);
+            setFollowingIds(nextFollowing);
+            setFollowerIds(nextFollowers);
+          }
+
+          const { data: reqRows } = await supabase
+            .from("message_requests")
+            .select("id, sender_id, recipient_id, status, initial_message")
+            .or(`sender_id.eq.${authedId},recipient_id.eq.${authedId}`);
+
+          if (active && Array.isArray(reqRows)) {
+            const reqMap: Record<string, ChatRequestState> = {};
+            for (const r of reqRows) {
+              const item = r as Record<string, unknown>;
+              const sId = String(item.sender_id || "");
+              const rId = String(item.recipient_id || "");
+              const peerId = sId === authedId ? rId : sId;
+              const rawStatus = String(item.status || "pending");
+              const status: ChatRequestState["status"] =
+                rawStatus === "accepted" || rawStatus === "declined"
+                  ? rawStatus
+                  : "pending";
+              if (peerId) {
+                reqMap[peerId] = {
+                  id: typeof item.id === "string" ? item.id : undefined,
+                  senderId: sId,
+                  recipientId: rId,
+                  status,
+                  initialMessage:
+                    typeof item.initial_message === "string"
+                      ? item.initial_message
+                      : undefined,
+                };
+              }
+            }
+            setRequestsByPeerId(reqMap);
           }
         }
 
@@ -915,9 +1063,7 @@ export default function MessagesPage() {
             parseTimestampMs(r.updated_at) ||
             0;
 
-          const explicitlyOnline = Boolean(
-            r.is_online ?? r.online ?? false
-          );
+          const explicitlyOnline = Boolean(r.is_online ?? r.online ?? false);
           const recentlyActive =
             lastLoginAt > 0 && baseNow - lastLoginAt <= ONLINE_WINDOW_MS;
 
@@ -937,6 +1083,7 @@ export default function MessagesPage() {
             lastMessageAt: 0,
             unreadCount: 0,
             messageCount: 0,
+            myReplyCount: 0,
             starred: false,
             blocked: blockedSet.has(uid),
             restricted: false,
@@ -1016,6 +1163,9 @@ export default function MessagesPage() {
               const unreadIncoming = threadMsgs.filter(
                 (m) => m.sender === "them" && !m.isReadByMe
               );
+              const myReplies = threadMsgs.filter(
+                (m) => m.senderId === authedId && m.recipientId === t.userId
+              ).length;
               const latest = threadMsgs[threadMsgs.length - 1];
               const latestTs = latest
                 ? latest.createdAtMs || baseNow - threadMsgs.length * 1000
@@ -1023,6 +1173,7 @@ export default function MessagesPage() {
               return {
                 ...t,
                 messageCount: threadMsgs.length,
+                myReplyCount: myReplies,
                 unreadCount: unreadIncoming.length,
                 lastMessageAt: latestTs,
                 previewText: latest
@@ -1181,6 +1332,8 @@ export default function MessagesPage() {
               ? nextRow.content
               : undefined;
 
+          const nextIsRead = Boolean(nextRow.is_read ?? false);
+
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== updatedId) return m;
@@ -1188,6 +1341,8 @@ export default function MessagesPage() {
                 ...m,
                 text: nextBody !== undefined ? nextBody : m.text,
                 edited: nextBody !== undefined ? true : m.edited,
+                isReadByPeer:
+                  senderId === currentUserId ? nextIsRead : m.isReadByPeer,
               };
             })
           );
@@ -1223,6 +1378,30 @@ export default function MessagesPage() {
     createSignedUrlForPath,
   ]);
 
+  const getConnectionTier = useCallback(
+    (peerId: string): "follow_back" | "one_way" | "none" => {
+      const followsThem = followingIds.has(peerId);
+      const followsMe = followerIds.has(peerId);
+      if (followsThem && followsMe) return "follow_back";
+      if (followsThem || followsMe) return "one_way";
+      return "none";
+    },
+    [followingIds, followerIds]
+  );
+
+  const canPeerSeeMyPrivateInfoAndStatus = useCallback(
+    (peerId: string): boolean => {
+      if (messagePrivacy === "followers_or_following") {
+        return followingIds.has(peerId) || followerIds.has(peerId);
+      }
+      const myRepliesToPeer = messages.filter(
+        (m) => m.senderId === currentUserId && m.recipientId === peerId
+      ).length;
+      return myRepliesToPeer >= REQUIRED_REPLIES_FOR_EVERYONE_ACCESS;
+    },
+    [messagePrivacy, followingIds, followerIds, messages, currentUserId]
+  );
+
   const enrichedThreads = useMemo(() => {
     return threads.map((t) => {
       if (!activeStatusEnabled) {
@@ -1240,6 +1419,7 @@ export default function MessagesPage() {
       };
     });
   }, [threads, onlineUserIds, activeStatusEnabled, nowMs]);
+
   const activeThread = useMemo(
     () => enrichedThreads.find((t) => t.userId === activeUserId) || null,
     [enrichedThreads, activeUserId]
@@ -1295,6 +1475,39 @@ export default function MessagesPage() {
     bottomOfMessagesRef.current?.scrollIntoView({ behavior: "auto" });
   }, [chatOpen, activeThread, threadMessages.length]);
 
+  const activeConnectionTier = useMemo(() => {
+    if (!activeThread) return "none" as const;
+    return getConnectionTier(activeThread.userId);
+  }, [activeThread, getConnectionTier]);
+
+  const activeRequest = useMemo(() => {
+    if (!activeThread) return undefined;
+    return requestsByPeerId[activeThread.userId];
+  }, [activeThread, requestsByPeerId]);
+
+  const requiresChatRequest = useMemo(() => {
+    if (!activeThread || !currentUserId) return false;
+    if (activeThread.blocked || activeThread.restricted) return false;
+    if (activeConnectionTier === "follow_back") return false;
+    if (activeThread.messagePrivacy === "everyone") return false;
+    return activeRequest?.status !== "accepted";
+  }, [
+    activeThread,
+    currentUserId,
+    activeConnectionTier,
+    activeRequest,
+  ]);
+
+  const canPeerSeeMyDetails = useMemo(() => {
+    if (!activeThread) return false;
+    return canPeerSeeMyPrivateInfoAndStatus(activeThread.userId);
+  }, [activeThread, canPeerSeeMyPrivateInfoAndStatus]);
+
+  const peerIsTypingNow = useMemo(() => {
+    if (!activeThread || !activeStatusEnabled || !canPeerSeeMyDetails) return false;
+    return typingUserIds.has(activeThread.userId);
+  }, [activeThread, activeStatusEnabled, canPeerSeeMyDetails, typingUserIds]);
+
   const blockedReason = useMemo(() => {
     if (!currentUserId) {
       return "Sign in to send messages on POJAX.";
@@ -1308,17 +1521,101 @@ export default function MessagesPage() {
     if (activeThread.restricted) {
       return `${activeThread.name} is restricted in this chat.`;
     }
-    if (activeThread.messagePrivacy === "nobody") {
-      return `${activeThread.name} has disabled incoming messages.`;
-    }
-    if (
-      activeThread.messagePrivacy === "followers_or_following" &&
-      !connectedUserIds.has(activeThread.userId)
-    ) {
-      return `${activeThread.name} only accepts messages from followers or people they follow.`;
+    if (requiresChatRequest) {
+      return activeRequest?.status === "pending" &&
+        activeRequest.senderId === currentUserId
+        ? `Chat request sent to ${activeThread.name}. Waiting for them to accept.`
+        : `Send a chat request to ${activeThread.name} to open this conversation.`;
     }
     return null;
-  }, [currentUserId, activeThread, connectedUserIds]);
+  }, [currentUserId, activeThread, requiresChatRequest, activeRequest]);
+
+  const handleTypingChange = useCallback(
+    (isTyping: boolean) => {
+      const ch = presenceChannelRef.current;
+      if (!ch || !currentUserId || !activeStatusEnabled) return;
+      void ch.track({
+        user_id: currentUserId,
+        online_at: new Date().toISOString(),
+        typing: isTyping,
+        typing_to: isTyping ? activeUserId : null,
+      });
+    },
+    [currentUserId, activeStatusEnabled, activeUserId]
+  );
+
+  async function handleSendChatRequest(e: React.FormEvent) {
+    e.preventDefault();
+    if (!currentUserId || !activeThread || submittingRequest) return;
+    setSubmittingRequest(true);
+    try {
+      const initialNote =
+        requestDraftText.trim() || `Hi ${activeThread.name}, can we chat?`;
+      const { data } = await supabase
+        .from("message_requests")
+        .upsert(
+          {
+            sender_id: currentUserId,
+            recipient_id: activeThread.userId,
+            status: "pending",
+            initial_message: initialNote,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "sender_id,recipient_id" }
+        )
+        .select("id, sender_id, recipient_id, status, initial_message")
+        .single();
+
+      setRequestsByPeerId((prev) => ({
+        ...prev,
+        [activeThread.userId]: {
+          id: typeof data?.id === "string" ? data.id : undefined,
+          senderId: currentUserId,
+          recipientId: activeThread.userId,
+          status: "pending",
+          initialMessage: initialNote,
+        },
+      }));
+      setRequestDraftText("");
+      setChatNotice(`Chat request sent to ${activeThread.name}.`);
+    } finally {
+      setSubmittingRequest(false);
+    }
+  }
+
+  async function handleRespondToChatRequest(
+    peerId: string,
+    decision: "accepted" | "declined"
+  ) {
+    if (!currentUserId) return;
+    await supabase
+      .from("message_requests")
+      .update({
+        status: decision,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("sender_id", peerId)
+      .eq("recipient_id", currentUserId);
+
+    setRequestsByPeerId((prev) => {
+      const existing = prev[peerId];
+      return {
+        ...prev,
+        [peerId]: {
+          id: existing?.id,
+          senderId: peerId,
+          recipientId: currentUserId,
+          status: decision,
+          initialMessage: existing?.initialMessage,
+        },
+      };
+    });
+    setChatNotice(
+      decision === "accepted"
+        ? "Chat request accepted. You can chat now."
+        : "Chat request declined."
+    );
+  }
 
   const markThreadAsRead = useCallback(
     (userId: string) => {
@@ -1342,7 +1639,7 @@ export default function MessagesPage() {
         prev.map((t) => (t.userId === userId ? { ...t, unreadCount: 0 } : t))
       );
 
-      if (currentUserId) {
+      if (currentUserId && readReceiptsEnabled) {
         void supabase
           .from("messages")
           .update({ read_at: new Date(readAt).toISOString(), is_read: true })
@@ -1350,7 +1647,7 @@ export default function MessagesPage() {
           .eq("recipient_id", currentUserId);
       }
     },
-    [currentUserId, supabase]
+    [currentUserId, readReceiptsEnabled, supabase]
   );
 
   const openPersonChat = useCallback(
@@ -1567,6 +1864,7 @@ export default function MessagesPage() {
       timeLabel,
       createdAtMs: sentAt,
       isReadByMe: true,
+      isReadByPeer: false,
     };
 
     setMessages((prev) => [...prev, newMsg]);
@@ -1578,6 +1876,7 @@ export default function MessagesPage() {
               lastLoginAt: Math.max(t.lastLoginAt, sentAt),
               lastMessageAt: sentAt,
               messageCount: t.messageCount + 1,
+              myReplyCount: t.myReplyCount + 1,
               unreadCount: 0,
               previewText: buildPreviewFromMessage(newMsg),
             }
@@ -1606,6 +1905,7 @@ export default function MessagesPage() {
           media_url: null,
           map_url: draft.mapUrl ?? null,
           static_map_url: draft.staticMapUrl ?? null,
+          disappearing_24h: disappearing24hEnabled,
         })
         .select("id")
         .single();
@@ -1645,6 +1945,56 @@ export default function MessagesPage() {
     }
   }
 
+  async function permanentlyDeleteConversation(peerId: string) {
+    const toRemove = messages.filter(
+      (m) =>
+        (m.senderId === currentUserId && m.recipientId === peerId) ||
+        (m.senderId === peerId && m.recipientId === currentUserId) ||
+        (m.sender === "me" && m.recipientId === peerId)
+    );
+
+    setMessages((prev) =>
+      prev.filter(
+        (m) =>
+          !(
+            (m.senderId === currentUserId && m.recipientId === peerId) ||
+            (m.senderId === peerId && m.recipientId === currentUserId) ||
+            (m.sender === "me" && m.recipientId === peerId)
+          )
+      )
+    );
+
+    const storagePaths = toRemove
+      .map((m) => m.storagePath)
+      .filter((p): p is string => Boolean(p));
+    if (storagePaths.length > 0) {
+      await supabase.storage.from(STORAGE_BUCKET).remove(storagePaths);
+    }
+
+    if (currentUserId) {
+      await supabase
+        .from("messages")
+        .delete()
+        .or(
+          `and(sender_id.eq.${currentUserId},recipient_id.eq.${peerId}),and(sender_id.eq.${peerId},recipient_id.eq.${currentUserId})`
+        );
+    }
+
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.userId === peerId
+          ? {
+              ...t,
+              messageCount: 0,
+              unreadCount: 0,
+              lastMessageAt: 0,
+              previewText: "Start Conversation",
+            }
+          : t
+      )
+    );
+  }
+
   async function handleConfirmDeleteYes() {
     if (!pendingDelete) return;
     const target = pendingDelete;
@@ -1674,6 +2024,12 @@ export default function MessagesPage() {
               : t
           )
         );
+      }
+
+      if (targetMsg?.storagePath && targetMsg.sender === "me") {
+        await supabase.storage
+          .from(STORAGE_BUCKET)
+          .remove([targetMsg.storagePath]);
       }
 
       if (!target.id.startsWith("msg-")) {
@@ -1765,56 +2121,11 @@ export default function MessagesPage() {
     }
 
     if (target.kind === "conversation") {
-      const peerId = target.userId;
-      const toRemove = messages.filter(
-        (m) =>
-          (m.senderId === currentUserId && m.recipientId === peerId) ||
-          (m.senderId === peerId && m.recipientId === currentUserId) ||
-          (m.sender === "me" && m.recipientId === peerId)
-      );
-
-      setMessages((prev) =>
-        prev.filter(
-          (m) =>
-            !(
-              (m.senderId === currentUserId && m.recipientId === peerId) ||
-              (m.senderId === peerId && m.recipientId === currentUserId) ||
-              (m.sender === "me" && m.recipientId === peerId)
-            )
-        )
-      );
-
-      const storagePaths = toRemove
-        .map((m) => m.storagePath)
-        .filter((p): p is string => Boolean(p));
-      if (storagePaths.length > 0) {
-        await supabase.storage.from(STORAGE_BUCKET).remove(storagePaths);
-      }
-
-      if (currentUserId) {
-        await supabase
-          .from("messages")
-          .delete()
-          .or(
-            `and(sender_id.eq.${currentUserId},recipient_id.eq.${peerId}),and(sender_id.eq.${peerId},recipient_id.eq.${currentUserId})`
-          );
-      }
-
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.userId === peerId
-            ? {
-                ...t,
-                messageCount: 0,
-                unreadCount: 0,
-                lastMessageAt: 0,
-                previewText: "Start Conversation",
-              }
-            : t
-        )
-      );
+      await permanentlyDeleteConversation(target.userId);
       setChatSettingsOpen(false);
-      setChatNotice("Conversation deleted.");
+      setChatNotice(
+        "Conversation, messages, and attached files permanently deleted."
+      );
     }
   }
 
@@ -1849,12 +2160,15 @@ export default function MessagesPage() {
     setChatNotice("Message reported to POJAX safety.");
   }
 
-  function handleToggleBlockPeer() {
-    if (!activeThread) return;
-    const nextBlocked = !activeThread.blocked;
+  function handleApplyBlockDecision(alsoDeleteConversation: boolean) {
+    if (!blockPromptTarget) return;
+    const { userId: targetPeerId, name: targetName } = blockPromptTarget;
+    setBlockPromptTarget(null);
+    setChatSettingsOpen(false);
+
     setThreads((prev) => {
       const updated = prev.map((t) =>
-        t.userId === activeThread.userId ? { ...t, blocked: nextBlocked } : t
+        t.userId === targetPeerId ? { ...t, blocked: true } : t
       );
       saveBlockedUserIds(
         currentUserId,
@@ -1862,12 +2176,40 @@ export default function MessagesPage() {
       );
       return updated;
     });
-    setChatSettingsOpen(false);
-    setChatNotice(
-      nextBlocked
-        ? `Blocked ${activeThread.name}. Manage blocked people in Settings.`
-        : `Unblocked ${activeThread.name}.`
-    );
+
+    if (alsoDeleteConversation) {
+      void permanentlyDeleteConversation(targetPeerId).then(() => {
+        setChatNotice(
+          `Blocked ${targetName} and permanently deleted the conversation and files.`
+        );
+      });
+    } else {
+      setChatNotice(`Blocked ${targetName}.`);
+    }
+  }
+
+  function handleToggleBlockPeer() {
+    if (!activeThread) return;
+    if (activeThread.blocked) {
+      setThreads((prev) => {
+        const updated = prev.map((t) =>
+          t.userId === activeThread.userId ? { ...t, blocked: false } : t
+        );
+        saveBlockedUserIds(
+          currentUserId,
+          updated.filter((t) => t.blocked).map((t) => t.userId)
+        );
+        return updated;
+      });
+      setChatSettingsOpen(false);
+      setChatNotice(`Unblocked ${activeThread.name}.`);
+      return;
+    }
+
+    setBlockPromptTarget({
+      userId: activeThread.userId,
+      name: activeThread.name,
+    });
   }
 
   function handleToggleRestrictPeer() {
@@ -1894,20 +2236,40 @@ export default function MessagesPage() {
     setChatNotice(`Reported conversation with ${activeThread.name}.`);
   }
 
-  function handleUnlockWithPin(e: React.FormEvent) {
+  async function handleUnlockWithPin(e: React.FormEvent) {
     e.preventDefault();
-    if (!savedPin) {
+    if (!savedPinHash) {
       setPinUnlocked(true);
       return;
     }
-    if (pinInput.trim() === savedPin) {
-      setPinUnlocked(true);
-      setPinError(null);
-      setPinInput("");
-      saveUnlockedForSession(currentUserId, true);
-    } else {
-      setPinError("Incorrect 6-digit PIN.");
+
+    const clean = pinInput.trim();
+    if (!/^\d{6}$/.test(clean)) {
+      setPinError("Enter your 6-digit PIN.");
+      return;
     }
+
+    if (savedPinHash.startsWith("legacy:")) {
+      const legacyCode = savedPinHash.slice("legacy:".length);
+      if (clean === legacyCode) {
+        setPinUnlocked(true);
+        setPinError(null);
+        setPinInput("");
+        saveUnlockedForSession(currentUserId, true);
+        return;
+      }
+    } else {
+      const hashed = await hashPinCandidate(clean);
+      if (hashed === savedPinHash) {
+        setPinUnlocked(true);
+        setPinError(null);
+        setPinInput("");
+        saveUnlockedForSession(currentUserId, true);
+        return;
+      }
+    }
+
+    setPinError("Incorrect 6-digit PIN.");
   }
 
   const newChatMatches = useMemo(() => {
@@ -1942,7 +2304,7 @@ export default function MessagesPage() {
       return "Delete this message for everyone? It will show 'This message is deleted'.";
     }
     if (pendingDelete.kind === "conversation") {
-      return "Delete this entire conversation?";
+      return "Permanently delete this entire conversation and all attached files?";
     }
     return "Delete this message for you?";
   }, [pendingDelete]);
@@ -1954,14 +2316,14 @@ export default function MessagesPage() {
       ? "text-base"
       : "text-sm";
 
-  if (savedPin && !pinUnlocked) {
+  if (savedPinHash && !pinUnlocked) {
     return (
       <main
         style={{ backgroundColor: appearance.bgColor }}
         className="flex min-h-screen items-center justify-center px-4 text-white"
       >
         <form
-          onSubmit={handleUnlockWithPin}
+          onSubmit={(e) => void handleUnlockWithPin(e)}
           className="w-full max-w-xs space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-5 text-center shadow-2xl"
         >
           <h1 className="text-sm font-black text-white">Messages Locked</h1>
@@ -1990,10 +2352,10 @@ export default function MessagesPage() {
             Unlock Messages
           </button>
           <Link
-            href="/dashboard"
+            href="/settings"
             className="block pt-1 text-xs font-semibold text-[#94a3b8] hover:text-white"
           >
-            Back to Dashboard
+            Reset PIN in Settings
           </Link>
         </form>
       </main>
@@ -2163,6 +2525,13 @@ export default function MessagesPage() {
             ) : (
               visibleThreads.map((person) => {
                 const hasUnread = person.unreadCount >= 1;
+                const canSeePeerDetails = canPeerSeeMyPrivateInfoAndStatus(
+                  person.userId
+                );
+                const incomingReq = requestsByPeerId[person.userId];
+                const hasPendingIncomingReq =
+                  incomingReq?.status === "pending" &&
+                  incomingReq.senderId === person.userId;
 
                 return (
                   <div
@@ -2177,10 +2546,12 @@ export default function MessagesPage() {
                       <div className="relative shrink-0">
                         <AvatarCircle
                           name={person.name}
-                          avatarUrl={person.avatarUrl}
+                          avatarUrl={
+                            canSeePeerDetails ? person.avatarUrl : null
+                          }
                           sizeClassName="h-11 w-11"
                         />
-                        {activeStatusEnabled && (
+                        {activeStatusEnabled && canSeePeerDetails && (
                           <span
                             title={person.isOnline ? "Online" : "Offline"}
                             className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
@@ -2193,9 +2564,16 @@ export default function MessagesPage() {
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-xs font-black text-white">
-                          {person.name}
-                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="truncate text-xs font-black text-white">
+                            {person.name}
+                          </p>
+                          {hasPendingIncomingReq && (
+                            <span className="shrink-0 rounded-full bg-[#06b6d4]/20 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
+                              Request
+                            </span>
+                          )}
+                        </div>
                         <p
                           className={`mt-0.5 truncate text-[11px] ${
                             hasUnread
@@ -2203,7 +2581,9 @@ export default function MessagesPage() {
                               : "font-normal text-[#94a3b8]"
                           }`}
                         >
-                          {person.previewText}
+                          {hasPendingIncomingReq && incomingReq.initialMessage
+                            ? `Request: ${incomingReq.initialMessage}`
+                            : person.previewText}
                         </p>
                       </div>
                     </button>
@@ -2234,8 +2614,12 @@ export default function MessagesPage() {
         <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
           <ChatTopBar
             recipientName={activeThread?.name || "User"}
-            recipientHandle={activeThread?.handle || "@user"}
-            recipientAvatarUrl={activeThread?.avatarUrl || null}
+            recipientHandle={
+              canPeerSeeMyDetails ? activeThread?.handle || "@user" : "@user"
+            }
+            recipientAvatarUrl={
+              canPeerSeeMyDetails ? activeThread?.avatarUrl || null : null
+            }
             presenceText={
               activeThread
                 ? formatLoginPresence(
@@ -2247,12 +2631,14 @@ export default function MessagesPage() {
                 : "Offline"
             }
             isOnline={Boolean(activeStatusEnabled && activeThread?.isOnline)}
+            showPresenceBadge={Boolean(activeStatusEnabled && canPeerSeeMyDetails)}
             starred={Boolean(activeThread?.starred)}
             callMode={callMode}
             cameraOn={cameraOn}
             micOn={micOn}
             disabled={!activeThread || Boolean(blockedReason)}
             onBack={() => {
+              handleTypingChange(false);
               setChatOpen(false);
               setChatSettingsOpen(false);
               setSelectedMsgId(null);
@@ -2293,7 +2679,9 @@ export default function MessagesPage() {
                 href="/settings"
                 className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
               >
-                <span>Open Message Settings (Text, Background, PIN &amp; Privacy)</span>
+                <span>
+                  Open Message Settings (Text, Background, PIN &amp; Privacy)
+                </span>
                 <span className="text-[11px] text-[#67e8f9]">&gt;</span>
               </Link>
 
@@ -2362,6 +2750,88 @@ export default function MessagesPage() {
               </button>
             </div>
           )}
+
+          {/* INCOMING CHAT REQUEST ACCEPT / DECLINE BAR */}
+          {activeThread &&
+            activeRequest?.status === "pending" &&
+            activeRequest.senderId === activeThread.userId && (
+              <div className="mx-4 mt-2 shrink-0 space-y-2 rounded-2xl border border-[#06b6d4]/40 bg-[#0b1628] p-3 text-xs">
+                <p className="font-bold text-white">
+                  Chat Request from {activeThread.name}
+                </p>
+                {activeRequest.initialMessage && (
+                  <p className="text-[11px] text-[#94a3b8]">
+                    &ldquo;{activeRequest.initialMessage}&rdquo;
+                  </p>
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleRespondToChatRequest(
+                        activeThread.userId,
+                        "accepted"
+                      )
+                    }
+                    className="rounded-xl bg-[#06b6d4] px-3 py-1.5 text-[11px] font-black text-[#050914]"
+                  >
+                    Accept Request
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleRespondToChatRequest(
+                        activeThread.userId,
+                        "declined"
+                      )
+                    }
+                    className="rounded-xl border border-slate-700 bg-[#050914] px-3 py-1.5 text-[11px] font-bold text-slate-300"
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {/* OUTGOING CHAT REQUEST COMPOSER WHEN CONNECTION / PRIVACY REQUIRES REQUEST */}
+          {activeThread &&
+            requiresChatRequest &&
+            !(
+              activeRequest?.status === "pending" &&
+              activeRequest.senderId === activeThread.userId
+            ) && (
+              <form
+                onSubmit={(e) => void handleSendChatRequest(e)}
+                className="mx-4 mt-2 shrink-0 space-y-2 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs"
+              >
+                <p className="font-bold text-white">
+                  Request to Open Chat with {activeThread.name}
+                </p>
+                <p className="text-[11px] text-[#94a3b8]">
+                  {activeConnectionTier === "follow_back"
+                    ? "Follow back is active."
+                    : activeConnectionTier === "one_way"
+                    ? "One-way follow requires a chat request to open messaging."
+                    : "No connection yet—send a chat request first."}
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={requestDraftText}
+                    onChange={(e) => setRequestDraftText(e.target.value)}
+                    placeholder={`Write a chat request to ${activeThread.name}...`}
+                    className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingRequest}
+                    className="shrink-0 rounded-xl bg-[#06b6d4] px-3.5 py-2 text-[11px] font-black text-[#050914] disabled:opacity-50"
+                  >
+                    {submittingRequest ? "Sending..." : "Send Request"}
+                  </button>
+                </div>
+              </form>
+            )}
 
           <section className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
             {!activeThread ? (
@@ -2633,9 +3103,21 @@ export default function MessagesPage() {
                         )
                       )}
 
-                      <div className="flex items-center justify-end gap-2 pt-0.5 text-[10px] opacity-80">
+                      <div className="flex items-center justify-end gap-1.5 pt-0.5 text-[10px] opacity-80">
                         {msg.edited && <span>Edited</span>}
                         <span>{msg.timeLabel}</span>
+                        {isMe && readReceiptsEnabled && (
+                          <span
+                            title={msg.isReadByPeer ? "Opened" : "Delivered"}
+                            className={`text-[9px] leading-none ${
+                              msg.isReadByPeer
+                                ? "font-bold text-[#67e8f9]"
+                                : "text-slate-300/80"
+                            }`}
+                          >
+                            {msg.isReadByPeer ? "✓✓" : "✓"}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -2739,18 +3221,59 @@ export default function MessagesPage() {
             <MediaCallComposer
               recipientName={activeThread?.name || "User"}
               recipientCoords={activeThread?.coords ?? null}
-              recipientAllowsDistance={Boolean(activeThread?.allowsDistance)}
+              recipientAllowsDistance={Boolean(
+                activeThread?.allowsDistance && canPeerSeeMyDetails
+              )}
+              disappearing24h={disappearing24hEnabled}
+              peerTyping={peerIsTypingNow}
               disabled={!activeThread}
               uploading={uploadingMedia}
               blockedReason={blockedReason}
               onSendMessage={handleSendMessage}
               onLocationCaptured={handleLocationCaptured}
+              onTypingChange={handleTypingChange}
             />
           </div>
         </div>
       )}
 
-      {selectedMessage ? null : null}
+      {/* BLOCK PERSON CHOICE: BLOCK ONLY VS BLOCK & PERMANENTLY DELETE CONVERSATION */}
+      {blockPromptTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4">
+          <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-4 text-xs shadow-2xl">
+            <h3 className="text-sm font-black text-white">
+              Block {blockPromptTarget.name}?
+            </h3>
+            <p className="text-[11px] text-[#94a3b8]">
+              Choose whether to block only or block and permanently delete the
+              conversation and all attached files from Supabase.
+            </p>
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => handleApplyBlockDecision(false)}
+                className="w-full rounded-xl border border-slate-700 bg-[#050914] py-2 font-bold text-white hover:border-[#06b6d4]"
+              >
+                Block Only
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApplyBlockDecision(true)}
+                className="w-full rounded-xl bg-rose-600 py-2 font-black text-white hover:bg-rose-500"
+              >
+                Block &amp; Delete Conversation Forever
+              </button>
+              <button
+                type="button"
+                onClick={() => setBlockPromptTarget(null)}
+                className="w-full rounded-xl py-1.5 font-semibold text-slate-400 hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmDeleteModal
         open={Boolean(pendingDelete)}

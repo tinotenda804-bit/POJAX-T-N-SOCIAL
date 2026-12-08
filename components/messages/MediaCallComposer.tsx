@@ -39,6 +39,7 @@ export function ChatTopBar({
   recipientAvatarUrl,
   presenceText,
   isOnline,
+  showPresenceBadge = true,
   starred,
   callMode,
   cameraOn,
@@ -58,6 +59,7 @@ export function ChatTopBar({
   recipientAvatarUrl: string | null;
   presenceText: string;
   isOnline: boolean;
+  showPresenceBadge?: boolean;
   starred: boolean;
   callMode: CallMode;
   cameraOn: boolean;
@@ -185,11 +187,13 @@ export function ChatTopBar({
                 {(recipientName || "U").slice(0, 1).toUpperCase()}
               </div>
             )}
-            <span
-              className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[#050914] ${
-                isOnline ? "bg-emerald-400" : "bg-amber-300"
-              }`}
-            />
+            {showPresenceBadge && (
+              <span
+                className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[#050914] ${
+                  isOnline ? "bg-emerald-400" : "bg-amber-300"
+                }`}
+              />
+            )}
           </div>
 
           <div className="min-w-0">
@@ -197,7 +201,8 @@ export function ChatTopBar({
               {recipientName}
             </p>
             <p className="truncate text-[10px] text-[#94a3b8]">
-              {recipientHandle} • {presenceText}
+              {recipientHandle}
+              {showPresenceBadge ? ` • ${presenceText}` : ""}
             </p>
           </div>
         </div>
@@ -470,20 +475,26 @@ export default function MediaCallComposer({
   recipientName,
   recipientCoords,
   recipientAllowsDistance,
+  disappearing24h = false,
+  peerTyping = false,
   disabled,
   uploading = false,
   blockedReason,
   onSendMessage,
   onLocationCaptured,
+  onTypingChange,
 }: {
   recipientName: string;
   recipientCoords?: Coordinates | null;
   recipientAllowsDistance?: boolean;
+  disappearing24h?: boolean;
+  peerTyping?: boolean;
   disabled?: boolean;
   uploading?: boolean;
   blockedReason?: string | null;
   onSendMessage: (draft: OutgoingMessageDraft) => void | Promise<void>;
   onLocationCaptured?: (coords: Coordinates) => void;
+  onTypingChange?: (isTyping: boolean) => void;
 }) {
   const [text, setText] = useState("");
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
@@ -526,6 +537,7 @@ export default function MediaCallComposer({
   const vnSecondsRef = useRef<number>(0);
   const vnTimerRef = useRef<number | null>(null);
   const vnStreamTimerRef = useRef<number | null>(null);
+  const typingStopTimerRef = useRef<number | null>(null);
 
   const isPhotoDraft = Boolean(
     pendingFile &&
@@ -569,11 +581,31 @@ export default function MediaCallComposer({
     return () => {
       if (vnTimerRef.current) window.clearInterval(vnTimerRef.current);
       if (vnStreamTimerRef.current) window.clearTimeout(vnStreamTimerRef.current);
+      if (typingStopTimerRef.current) window.clearTimeout(typingStopTimerRef.current);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
   }, []);
+
+  function handleTextInputChange(nextValue: string) {
+    setText(nextValue);
+    if (!onTypingChange) return;
+
+    const hasContent = nextValue.trim().length > 0;
+    onTypingChange(hasContent);
+
+    if (typingStopTimerRef.current) {
+      window.clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+
+    if (hasContent) {
+      typingStopTimerRef.current = window.setTimeout(() => {
+        onTypingChange(false);
+      }, 1500);
+    }
+  }
 
   function openFilePicker(kindLabel: string, accept: string) {
     setAttachMenuOpen(false);
@@ -789,6 +821,12 @@ export default function MediaCallComposer({
       return;
     }
 
+    if (typingStopTimerRef.current) {
+      window.clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    onTypingChange?.(false);
+
     let finalFile = pendingFile;
     if (finalFile && isPhotoDraft) {
       const hasEdits =
@@ -864,13 +902,20 @@ export default function MediaCallComposer({
   })`;
 
   return (
-    <div className="relative space-y-2">
+    <div className="relative space-y-1.5">
       <input
         ref={fileInputRef}
         type="file"
         onChange={handleFileSelected}
         className="hidden"
       />
+
+      {peerTyping && !isBlocked && (
+        <div className="flex items-center gap-1.5 px-2 text-[10px] font-medium text-[#67e8f9]">
+          <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#67e8f9]" />
+          <span>typing....</span>
+        </div>
+      )}
 
       {isBlocked && (
         <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-[11px] font-semibold text-amber-200">
@@ -1091,7 +1136,10 @@ export default function MediaCallComposer({
         </p>
       )}
 
-      <form onSubmit={(e) => void handleSubmit(e)} className="flex items-center gap-2">
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="flex items-center gap-1.5"
+      >
         <button
           type="button"
           disabled={disabled || uploading || isBlocked}
@@ -1109,7 +1157,7 @@ export default function MediaCallComposer({
           onClick={() => void handleVnButtonClick()}
           aria-label={recordingVn ? "Stop Voice Note" : "Record Voice Note"}
           title={recordingVn ? "Stop Recording" : "Record Voice Note (max 59s)"}
-          className={`flex h-10 shrink-0 items-center justify-center gap-1 rounded-full border px-3 text-xs font-bold transition disabled:opacity-40 ${
+          className={`flex h-10 shrink-0 items-center justify-center gap-1 rounded-full border px-2.5 text-xs font-bold transition disabled:opacity-40 ${
             recordingVn
               ? "border-rose-500 bg-rose-600 text-white"
               : "border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
@@ -1119,18 +1167,40 @@ export default function MediaCallComposer({
           {recordingVn && <span>{vnSeconds}s</span>}
         </button>
 
-        <input
-          type="text"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          disabled={disabled || uploading || isBlocked}
-          placeholder={
-            isBlocked
-              ? "Messaging unavailable"
-              : `Message ${recipientName}`
-          }
-          className="h-10 min-w-0 flex-1 rounded-full border border-slate-700 bg-[#0b1628] px-4 text-xs text-white placeholder-[#94a3b8] outline-none transition focus:border-[#06b6d4] disabled:opacity-50"
-        />
+        <div className="relative flex h-10 min-w-0 flex-1 items-center rounded-full border border-slate-700 bg-[#0b1628] pr-2 transition focus-within:border-[#06b6d4]">
+          <input
+            type="text"
+            value={text}
+            onChange={(e) => handleTextInputChange(e.target.value)}
+            disabled={disabled || uploading || isBlocked}
+            placeholder={
+              isBlocked ? "Messaging unavailable" : `Message ${recipientName}`
+            }
+            className={`h-full min-w-0 flex-1 rounded-full bg-transparent pl-3.5 text-xs text-white placeholder-[#94a3b8] outline-none disabled:opacity-50 ${
+              disappearing24h ? "pr-1.5" : "pr-2"
+            }`}
+          />
+          {disappearing24h && !isBlocked && (
+            <span
+              title="Disappearing messages (24h) is ON"
+              aria-label="Disappearing messages 24h active"
+              className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded-full bg-[#050914] px-1.5 text-[9px] font-bold text-[#67e8f9]"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                className="h-2.5 w-2.5"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" strokeLinecap="round" />
+              </svg>
+              <span>24h</span>
+            </span>
+          )}
+        </div>
 
         <button
           type="submit"

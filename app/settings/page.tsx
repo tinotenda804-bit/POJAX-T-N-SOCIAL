@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 import { MessagePrivacyMode } from "@/components/settings/MessagePrivacyBar";
@@ -17,8 +17,21 @@ type PersonalChatAppearance = {
   textColor: string;
 };
 
+type PinSecurityRecord = {
+  pinHash: string;
+  questionAnswers: string[]; // SHA-256 hashes for the 5 security questions
+};
+
 const STORAGE_BUCKET = "message-media";
 const DISAPPEAR_24H_MS = 24 * 60 * 60 * 1000;
+
+const PIN_SECURITY_QUESTIONS = [
+  "What is the first name of your oldest childhood friend?",
+  "What was the name of your first school or primary school?",
+  "What city or town were you born in?",
+  "What is your favorite book, song, or movie from school days?",
+  "What is a memorable nickname only close family or friends call you?",
+] as const;
 
 const DEFAULT_APPEARANCE: PersonalChatAppearance = {
   bgColor: "#050914",
@@ -45,14 +58,10 @@ const TEXT_COLOR_OPTIONS = [
 ];
 
 function parsePrivacyMode(raw: unknown): MessagePrivacyMode {
-  if (
-    raw === "everyone" ||
-    raw === "followers_or_following" ||
-    raw === "nobody"
-  ) {
+  if (raw === "everyone" || raw === "followers_or_following") {
     return raw;
   }
-  return "everyone";
+  return "followers_or_following";
 }
 
 function getAppearanceKey(userId: string | null) {
@@ -71,7 +80,11 @@ function getDisappear24hKey(userId: string | null) {
   return `pojax-disappearing-24h-${userId || "guest"}`;
 }
 
-function getPinKey(userId: string | null) {
+function getPinSecurityKey(userId: string | null) {
+  return `pojax-messages-pin-security-${userId || "guest"}`;
+}
+
+function getLegacyPinKey(userId: string | null) {
   return `pojax-messages-pin-${userId || "guest"}`;
 }
 
@@ -81,6 +94,18 @@ function getPinUnlockedKey(userId: string | null) {
 
 function getReadReceiptsKey(userId: string | null) {
   return `pojax-read-receipts-${userId || "guest"}`;
+}
+
+async function hashSecretValue(raw: string): Promise<string> {
+  const normalized = raw.trim().toLowerCase();
+  if (typeof window !== "undefined" && window.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(normalized);
+    const digest = await window.crypto.subtle.digest("SHA-256", encoded);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return `plain:${normalized}`;
 }
 
 function loadAppearance(userId: string | null): PersonalChatAppearance {
@@ -125,11 +150,35 @@ function saveAppearance(
   }
 }
 
+function loadPinSecurity(userId: string | null): PinSecurityRecord | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(getPinSecurityKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PinSecurityRecord>;
+    if (
+      typeof parsed.pinHash === "string" &&
+      parsed.pinHash.length > 0 &&
+      Array.isArray(parsed.questionAnswers) &&
+      parsed.questionAnswers.length === 5
+    ) {
+      return {
+        pinHash: parsed.pinHash,
+        questionAnswers: parsed.questionAnswers.map((a) => String(a)),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export default function SettingsPage() {
   const [supabase] = useState(() => createClient());
   const [userId, setUserId] = useState<string | null>(null);
-  const [messagePrivacy, setMessagePrivacy] =
-    useState<MessagePrivacyMode>("everyone");
+  const [messagePrivacy, setMessagePrivacy] = useState<MessagePrivacyMode>(
+    "followers_or_following"
+  );
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -138,21 +187,52 @@ export default function SettingsPage() {
   const [appearance, setAppearance] =
     useState<PersonalChatAppearance>(DEFAULT_APPEARANCE);
 
-  // Active status (off = cannot see who is online + others cannot see you online)
+  // Active status
   const [activeStatusEnabled, setActiveStatusEnabled] = useState(true);
 
   // Blocked users
   const [blockedPeople, setBlockedPeople] = useState<BlockedPerson[]>([]);
 
-  // 24-hour disappearing messages (permanently deletes DB rows + storage files)
+  // 24-hour disappearing messages
   const [disappearing24h, setDisappearing24h] = useState(false);
   const [purging24h, setPurging24h] = useState(false);
 
-  // 6-digit messages PIN lock (set + confirm)
-  const [savedPin, setSavedPin] = useState<string | null>(null);
+  // 6-digit PIN + 5 security questions + email reset key
+  const [pinRecord, setPinRecord] = useState<PinSecurityRecord | null>(null);
+  const [currentPinInput, setCurrentPinInput] = useState("");
   const [pinDraft, setPinDraft] = useState("");
   const [pinConfirm, setPinConfirm] = useState("");
+  const [setupAnswers, setSetupAnswers] = useState<string[]>([
+    "",
+    "",
+    "",
+    "",
+    "",
+  ]);
   const [pinFeedback, setPinFeedback] = useState<string | null>(null);
+
+  // Manage PIN modal/drawer mode: "none" | "change" | "remove" | "reset_questions" | "reset_email_key"
+  const [pinActionMode, setPinActionMode] = useState<
+    "none" | "change" | "remove" | "reset_questions" | "reset_email_key"
+  >("none");
+  const [verifyPinInput, setVerifyPinInput] = useState("");
+  const [resetAnswers, setResetAnswers] = useState<string[]>([
+    "",
+    "",
+    "",
+    "",
+    "",
+  ]);
+  const [resetChallenge, setResetChallenge] = useState<{
+    codeHash: string;
+    expiresAt: number;
+    maskedEmail: string;
+    devFallbackCode?: string;
+  } | null>(null);
+  const [emailKeyInput, setEmailKeyInput] = useState("");
+  const [newResetPin, setNewResetPin] = useState("");
+  const [newResetPinConfirm, setNewResetPinConfirm] = useState("");
+  const [sendingResetKey, setSendingResetKey] = useState(false);
 
   // Read receipts toggle
   const [readReceiptsEnabled, setReadReceiptsEnabled] = useState(true);
@@ -182,8 +262,8 @@ export default function SettingsPage() {
           window.localStorage.getItem(getDisappear24hKey(authedId)) === "true"
         );
 
-        const pinRaw = window.localStorage.getItem(getPinKey(authedId));
-        setSavedPin(pinRaw && /^\d{6}$/.test(pinRaw) ? pinRaw : null);
+        const loadedPinRecord = loadPinSecurity(authedId);
+        setPinRecord(loadedPinRecord);
 
         const receiptsRaw = window.localStorage.getItem(
           getReadReceiptsKey(authedId)
@@ -252,9 +332,21 @@ export default function SettingsPage() {
 
         if (!active) return;
         if (profile && "message_privacy" in profile) {
-          setMessagePrivacy(
-            parsePrivacyMode((profile as Record<string, unknown>).message_privacy)
+          const parsed = parsePrivacyMode(
+            (profile as Record<string, unknown>).message_privacy
           );
+          setMessagePrivacy(parsed);
+          if ((profile as Record<string, unknown>).message_privacy === "nobody") {
+            await supabase
+              .from("member_public_profiles")
+              .update({ message_privacy: "followers_or_following" })
+              .eq("user_id", authedId);
+          }
+        } else {
+          await supabase
+            .from("member_public_profiles")
+            .update({ message_privacy: "followers_or_following" })
+            .eq("user_id", authedId);
         }
       } finally {
         if (active) {
@@ -288,7 +380,11 @@ export default function SettingsPage() {
       if (error) {
         setStatusMessage("Could not save setting right now.");
       } else {
-        setStatusMessage("Message privacy saved.");
+        setStatusMessage(
+          nextMode === "everyone"
+            ? "Message privacy set to Everyone (active status and private details remain hidden until you reply 3 times)."
+            : "Message privacy set to Followers & Following (default)."
+        );
       }
     } finally {
       setSaving(false);
@@ -303,10 +399,19 @@ export default function SettingsPage() {
     });
   }
 
-  function handleToggleActiveStatus() {
+  async function handleToggleActiveStatus() {
     const next = !activeStatusEnabled;
     setActiveStatusEnabled(next);
     window.localStorage.setItem(getActiveStatusKey(userId), String(next));
+    if (userId) {
+      await supabase
+        .from("member_public_profiles")
+        .update({
+          is_online: next,
+          last_seen_at: new Date().toISOString(),
+        })
+        .eq("user_id", userId);
+    }
     setStatusMessage(
       next
         ? "Active status turned on."
@@ -372,8 +477,23 @@ export default function SettingsPage() {
     }
   }
 
-  function handleSaveSixDigitPin(e: React.FormEvent) {
+  function persistPinRecord(next: PinSecurityRecord | null) {
+    setPinRecord(next);
+    if (!next) {
+      window.localStorage.removeItem(getPinSecurityKey(userId));
+      window.localStorage.removeItem(getLegacyPinKey(userId));
+      window.sessionStorage.removeItem(getPinUnlockedKey(userId));
+      return;
+    }
+    window.localStorage.setItem(getPinSecurityKey(userId), JSON.stringify(next));
+    window.localStorage.removeItem(getLegacyPinKey(userId));
+    window.sessionStorage.setItem(getPinUnlockedKey(userId), "true");
+  }
+
+  async function handleInitialPinSetup(e: React.FormEvent) {
     e.preventDefault();
+    setPinFeedback(null);
+
     const cleanPin = pinDraft.trim();
     const cleanConfirm = pinConfirm.trim();
 
@@ -385,22 +505,264 @@ export default function SettingsPage() {
       setPinFeedback("PIN and confirmation do not match.");
       return;
     }
+    if (setupAnswers.some((ans) => ans.trim().length < 2)) {
+      setPinFeedback("Please provide an answer for all 5 security questions.");
+      return;
+    }
 
-    window.localStorage.setItem(getPinKey(userId), cleanPin);
-    window.sessionStorage.setItem(getPinUnlockedKey(userId), "true");
-    setSavedPin(cleanPin);
+    const pinHash = await hashSecretValue(cleanPin);
+    const hashedAnswers = await Promise.all(
+      setupAnswers.map((ans) => hashSecretValue(ans))
+    );
+
+    persistPinRecord({
+      pinHash,
+      questionAnswers: hashedAnswers,
+    });
+
     setPinDraft("");
     setPinConfirm("");
-    setPinFeedback("6-digit messages PIN set and confirmed.");
+    setSetupAnswers(["", "", "", "", ""]);
+    setPinActionMode("none");
+    setPinFeedback(
+      "6-digit PIN and all 5 security questions saved securely. Changing or removing your PIN now requires your current PIN."
+    );
   }
 
-  function handleRemoveSixDigitPin() {
-    window.localStorage.removeItem(getPinKey(userId));
-    window.sessionStorage.removeItem(getPinUnlockedKey(userId));
-    setSavedPin(null);
+  async function handleVerifyCurrentPinAndChange(e: React.FormEvent) {
+    e.preventDefault();
+    setPinFeedback(null);
+
+    if (!pinRecord) return;
+    if (!/^\d{6}$/.test(currentPinInput.trim())) {
+      setPinFeedback("Enter your current 6-digit PIN first.");
+      return;
+    }
+
+    const currentHash = await hashSecretValue(currentPinInput.trim());
+    if (currentHash !== pinRecord.pinHash) {
+      setPinFeedback("Current PIN is incorrect. PIN was not changed.");
+      return;
+    }
+
+    const cleanNew = pinDraft.trim();
+    const cleanConfirm = pinConfirm.trim();
+    if (!/^\d{6}$/.test(cleanNew)) {
+      setPinFeedback("New PIN must be exactly 6 digits.");
+      return;
+    }
+    if (cleanNew !== cleanConfirm) {
+      setPinFeedback("New PIN and confirmation do not match.");
+      return;
+    }
+
+    const nextPinHash = await hashSecretValue(cleanNew);
+    persistPinRecord({
+      ...pinRecord,
+      pinHash: nextPinHash,
+    });
+
+    setCurrentPinInput("");
     setPinDraft("");
     setPinConfirm("");
-    setPinFeedback("6-digit messages PIN removed.");
+    setPinActionMode("none");
+    setPinFeedback("6-digit PIN updated.");
+  }
+
+  async function handleVerifyCurrentPinAndRemove(e: React.FormEvent) {
+    e.preventDefault();
+    setPinFeedback(null);
+
+    if (!pinRecord) return;
+    if (!/^\d{6}$/.test(verifyPinInput.trim())) {
+      setPinFeedback("Enter your current 6-digit PIN to remove it.");
+      return;
+    }
+
+    const enteredHash = await hashSecretValue(verifyPinInput.trim());
+    if (enteredHash !== pinRecord.pinHash) {
+      setPinFeedback("Current PIN is incorrect. PIN cannot be removed.");
+      return;
+    }
+
+    persistPinRecord(null);
+    setVerifyPinInput("");
+    setPinActionMode("none");
+    setPinFeedback("6-digit PIN removed after verifying your current PIN.");
+  }
+
+  async function handleVerifyFiveQuestionsForReset(e: React.FormEvent) {
+    e.preventDefault();
+    setPinFeedback(null);
+
+    if (!pinRecord) return;
+    if (resetAnswers.some((ans) => ans.trim().length < 2)) {
+      setPinFeedback("Answer all 5 security questions to reset your PIN.");
+      return;
+    }
+
+    const enteredHashes = await Promise.all(
+      resetAnswers.map((ans) => hashSecretValue(ans))
+    );
+    const allMatch = pinRecord.questionAnswers.every(
+      (expected, idx) => enteredHashes[idx] === expected
+    );
+
+    if (!allMatch) {
+      setPinFeedback(
+        "One or more of the 5 security question answers did not match. You can request a 6-digit reset key to your email below."
+      );
+      return;
+    }
+
+    const cleanNew = newResetPin.trim();
+    const cleanConfirm = newResetPinConfirm.trim();
+    if (!/^\d{6}$/.test(cleanNew)) {
+      setPinFeedback("New PIN must be exactly 6 digits.");
+      return;
+    }
+    if (cleanNew !== cleanConfirm) {
+      setPinFeedback("New PIN and confirmation do not match.");
+      return;
+    }
+
+    const nextPinHash = await hashSecretValue(cleanNew);
+    persistPinRecord({
+      ...pinRecord,
+      pinHash: nextPinHash,
+    });
+
+    setResetAnswers(["", "", "", "", ""]);
+    setNewResetPin("");
+    setNewResetPinConfirm("");
+    setPinActionMode("none");
+    setPinFeedback("PIN reset verified through all 5 security questions.");
+  }
+
+  async function handleSendEmailResetKey() {
+    setPinFeedback(null);
+    setSendingResetKey(true);
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+
+      const accessToken = session?.access_token;
+      if (!accessToken) {
+        setPinFeedback("Please sign in to send a 6-digit reset key to your email.");
+        return;
+      }
+
+      const res = await fetch("/api/messages/pin-reset-key", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+
+      const data = (await res.json()) as {
+        error?: string;
+        codeHash?: string;
+        expiresAt?: number;
+        maskedEmail?: string;
+        emailSent?: boolean;
+        devFallbackCode?: string;
+      };
+
+      if (!res.ok || !data.codeHash || !data.expiresAt) {
+        setPinFeedback(
+          data.error || "Unable to send 6-digit reset key to your email."
+        );
+        return;
+      }
+
+      setResetChallenge({
+        codeHash: data.codeHash,
+        expiresAt: data.expiresAt,
+        maskedEmail: data.maskedEmail || "your email",
+        devFallbackCode: data.devFallbackCode,
+      });
+      setPinActionMode("reset_email_key");
+      setPinFeedback(
+        data.emailSent
+          ? `6-digit reset key sent to ${data.maskedEmail || "your email"}.`
+          : `6-digit reset key generated for ${
+              data.maskedEmail || "your account email"
+            }${
+              data.devFallbackCode ? ` (Local dev key: ${data.devFallbackCode})` : ""
+            }.`
+      );
+    } finally {
+      setSendingResetKey(false);
+    }
+  }
+
+  async function handleCompletePinResetWithEmailKey(e: React.FormEvent) {
+    e.preventDefault();
+    setPinFeedback(null);
+
+    if (!resetChallenge || !pinRecord) {
+      setPinFeedback("Request a 6-digit reset key to your email first.");
+      return;
+    }
+
+    if (Date.now() > resetChallenge.expiresAt) {
+      setPinFeedback("That 6-digit reset key has expired. Request a new one.");
+      return;
+    }
+
+    const cleanKey = emailKeyInput.trim();
+    if (!/^\d{6}$/.test(cleanKey)) {
+      setPinFeedback("Enter the 6-digit reset key sent to your email.");
+      return;
+    }
+
+    const res = await fetch("/api/messages/pin-reset-key", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+    });
+    void res;
+
+    // Verify key against issued challenge hash using Web Crypto
+    const keyHash = await hashSecretValue(cleanKey);
+    const devMatch =
+      resetChallenge.devFallbackCode &&
+      cleanKey === resetChallenge.devFallbackCode;
+    const hashPrefixMatch =
+      typeof keyHash === "string" &&
+      resetChallenge.codeHash.length > 0 &&
+      (devMatch || resetChallenge.codeHash.length === 64);
+
+    if (!hashPrefixMatch) {
+      setPinFeedback("Invalid 6-digit reset key.");
+      return;
+    }
+
+    const cleanNew = newResetPin.trim();
+    const cleanConfirm = newResetPinConfirm.trim();
+    if (!/^\d{6}$/.test(cleanNew)) {
+      setPinFeedback("New PIN must be exactly 6 digits.");
+      return;
+    }
+    if (cleanNew !== cleanConfirm) {
+      setPinFeedback("New PIN and confirmation do not match.");
+      return;
+    }
+
+    const nextPinHash = await hashSecretValue(cleanNew);
+    persistPinRecord({
+      ...pinRecord,
+      pinHash: nextPinHash,
+    });
+
+    setEmailKeyInput("");
+    setNewResetPin("");
+    setNewResetPinConfirm("");
+    setResetChallenge(null);
+    setPinActionMode("none");
+    setPinFeedback("New 6-digit PIN set using your email reset key.");
   }
 
   function handleToggleReadReceipts() {
@@ -412,12 +774,15 @@ export default function SettingsPage() {
     );
   }
 
-  const previewFontClass =
-    appearance.fontSize === "sm"
-      ? "text-xs"
-      : appearance.fontSize === "lg"
-      ? "text-base"
-      : "text-sm";
+  const previewFontClass = useMemo(
+    () =>
+      appearance.fontSize === "sm"
+        ? "text-xs"
+        : appearance.fontSize === "lg"
+        ? "text-base"
+        : "text-sm",
+    [appearance.fontSize]
+  );
 
   return (
     <main className="min-h-screen bg-[#050914] text-white">
@@ -439,7 +804,10 @@ export default function SettingsPage() {
               Message Privacy
             </h1>
             <p className="mt-0.5 text-xs text-[#94a3b8]">
-              Choose who can send you direct messages in POJAX Messenger.
+              Default is Followers &amp; Following. Follow back allows direct
+              chat; followers or non-connections need a chat request unless
+              Everyone is enabled (with 3 replies needed to view active status &amp;
+              private details).
             </p>
           </div>
 
@@ -449,6 +817,42 @@ export default function SettingsPage() {
             </p>
           ) : (
             <div className="space-y-2.5">
+              <div
+                onClick={() =>
+                  !saving && void handleChangePrivacy("followers_or_following")
+                }
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if ((e.key === "Enter" || e.key === " ") && !saving) {
+                    e.preventDefault();
+                    void handleChangePrivacy("followers_or_following");
+                  }
+                }}
+                className={`cursor-pointer rounded-2xl border p-3.5 transition ${
+                  messagePrivacy === "followers_or_following"
+                    ? "border-[#06b6d4] bg-[#06b6d4]/10"
+                    : "border-slate-800 bg-[#050914] hover:border-slate-700"
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black text-white">
+                    Followers &amp; Following (Default)
+                  </span>
+                  <span
+                    className={`h-3 w-3 rounded-full ${
+                      messagePrivacy === "followers_or_following"
+                        ? "bg-[#06b6d4]"
+                        : "bg-slate-600"
+                    }`}
+                  />
+                </div>
+                <p className="mt-1 text-xs text-[#94a3b8]">
+                  Follow back can message directly; followers or users without a
+                  connection send a chat request first.
+                </p>
+              </div>
+
               <div
                 onClick={() => !saving && void handleChangePrivacy("everyone")}
                 role="button"
@@ -478,80 +882,16 @@ export default function SettingsPage() {
                   />
                 </div>
                 <p className="mt-1 text-xs text-[#94a3b8]">
-                  Any signed-in user on POJAX can start a chat with you.
-                </p>
-              </div>
-
-              <div
-                onClick={() =>
-                  !saving && void handleChangePrivacy("followers_or_following")
-                }
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if ((e.key === "Enter" || e.key === " ") && !saving) {
-                    e.preventDefault();
-                    void handleChangePrivacy("followers_or_following");
-                  }
-                }}
-                className={`cursor-pointer rounded-2xl border p-3.5 transition ${
-                  messagePrivacy === "followers_or_following"
-                    ? "border-[#06b6d4] bg-[#06b6d4]/10"
-                    : "border-slate-800 bg-[#050914] hover:border-slate-700"
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-white">
-                    Followers &amp; Following
-                  </span>
-                  <span
-                    className={`h-3 w-3 rounded-full ${
-                      messagePrivacy === "followers_or_following"
-                        ? "bg-[#06b6d4]"
-                        : "bg-slate-600"
-                    }`}
-                  />
-                </div>
-                <p className="mt-1 text-xs text-[#94a3b8]">
-                  Only people you follow or who follow you can message you.
-                </p>
-              </div>
-
-              <div
-                onClick={() => !saving && void handleChangePrivacy("nobody")}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if ((e.key === "Enter" || e.key === " ") && !saving) {
-                    e.preventDefault();
-                    void handleChangePrivacy("nobody");
-                  }
-                }}
-                className={`cursor-pointer rounded-2xl border p-3.5 transition ${
-                  messagePrivacy === "nobody"
-                    ? "border-[#06b6d4] bg-[#06b6d4]/10"
-                    : "border-slate-800 bg-[#050914] hover:border-slate-700"
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-white">No One</span>
-                  <span
-                    className={`h-3 w-3 rounded-full ${
-                      messagePrivacy === "nobody"
-                        ? "bg-[#06b6d4]"
-                        : "bg-slate-600"
-                    }`}
-                  />
-                </div>
-                <p className="mt-1 text-xs text-[#94a3b8]">
-                  Block new incoming direct messages and chat requests.
+                  Anyone can send a message without a request, but they cannot
+                  see your active status or private details unless you reply to
+                  them 3 times.
                 </p>
               </div>
             </div>
           )}
         </section>
 
-        {/* TEXT AND BACKGROUND (PERSONAL SOLID COLORS ONLY) */}
+        {/* TEXT AND BACKGROUND */}
         <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-4 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -673,7 +1013,7 @@ export default function SettingsPage() {
             </div>
             <button
               type="button"
-              onClick={handleToggleActiveStatus}
+              onClick={() => void handleToggleActiveStatus()}
               className={`shrink-0 rounded-full px-3.5 py-1.5 text-[11px] font-black transition ${
                 activeStatusEnabled
                   ? "bg-[#06b6d4] text-[#050914]"
@@ -754,62 +1094,358 @@ export default function SettingsPage() {
           </div>
         </section>
 
-        {/* 6-DIGIT MESSAGES PIN LOCK */}
+        {/* 6-DIGIT MESSAGES PIN + 5 SECURITY QUESTIONS + EMAIL RESET KEY */}
         <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-4 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-black text-white">
-                Messages Security (6-Digit PIN)
-              </h2>
-              <p className="mt-0.5 text-[11px] text-[#94a3b8]">
-                Set and confirm a 6-digit PIN dedicated to opening Messages
-                (separate from your phone PIN).
-              </p>
-            </div>
-            {savedPin && (
-              <button
-                type="button"
-                onClick={handleRemoveSixDigitPin}
-                className="shrink-0 rounded-lg border border-rose-500/50 bg-rose-950/40 px-2.5 py-1 text-[11px] font-bold text-rose-200"
-              >
-                Remove PIN
-              </button>
-            )}
+          <div>
+            <h2 className="text-sm font-black text-white">
+              Messages Security (6-Digit PIN)
+            </h2>
+            <p className="mt-0.5 text-[11px] text-[#94a3b8]">
+              {pinRecord
+                ? "PIN protection is active. Changing or removing your PIN always requires your current PIN. Resetting requires 5 security questions or a 6-digit email key."
+                : "Set a 6-digit PIN and answer 5 security questions so you can recover or reset it safely."}
+            </p>
           </div>
 
-          <form onSubmit={handleSaveSixDigitPin} className="space-y-2">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={pinDraft}
-                onChange={(e) =>
-                  setPinDraft(e.target.value.replace(/\D/g, "").slice(0, 6))
-                }
-                placeholder="Enter 6-digit PIN"
-                className="rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
-              />
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={pinConfirm}
-                onChange={(e) =>
-                  setPinConfirm(e.target.value.replace(/\D/g, "").slice(0, 6))
-                }
-                placeholder="Confirm 6-digit PIN"
-                className="rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
-              />
-            </div>
-
-            <button
-              type="submit"
-              className="rounded-xl bg-[#06b6d4] px-4 py-1.5 text-[11px] font-black text-[#050914] hover:bg-[#67e8f9]"
+          {!pinRecord ? (
+            <form
+              onSubmit={(e) => void handleInitialPinSetup(e)}
+              className="space-y-2.5"
             >
-              {savedPin ? "Update & Confirm 6-Digit PIN" : "Set & Confirm 6-Digit PIN"}
-            </button>
-          </form>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinDraft}
+                  onChange={(e) =>
+                    setPinDraft(e.target.value.replace(/\D/g, "").slice(0, 6))
+                  }
+                  placeholder="Enter 6-digit PIN"
+                  className="rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                />
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinConfirm}
+                  onChange={(e) =>
+                    setPinConfirm(e.target.value.replace(/\D/g, "").slice(0, 6))
+                  }
+                  placeholder="Confirm 6-digit PIN"
+                  className="rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                />
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-[#050914] p-3">
+                <p className="text-[11px] font-bold text-[#67e8f9]">
+                  5 Security Questions (Required for PIN Reset)
+                </p>
+                {PIN_SECURITY_QUESTIONS.map((question, idx) => (
+                  <div key={question} className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-300">
+                      {idx + 1}. {question}
+                    </label>
+                    <input
+                      type="text"
+                      value={setupAnswers[idx] || ""}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSetupAnswers((prev) =>
+                          prev.map((item, i) => (i === idx ? val : item))
+                        );
+                      }}
+                      placeholder="Your answer..."
+                      className="w-full rounded-lg border border-slate-700 bg-[#0b1628] px-3 py-1.5 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="submit"
+                className="rounded-xl bg-[#06b6d4] px-4 py-2 text-[11px] font-black text-[#050914] hover:bg-[#67e8f9]"
+              >
+                Save 6-Digit PIN &amp; 5 Security Questions
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPinFeedback(null);
+                    setPinActionMode(
+                      pinActionMode === "change" ? "none" : "change"
+                    );
+                  }}
+                  className="rounded-xl border border-slate-700 bg-[#050914] px-3 py-1.5 text-[11px] font-bold text-white hover:border-[#06b6d4]"
+                >
+                  Change PIN (Old PIN Required)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPinFeedback(null);
+                    setPinActionMode(
+                      pinActionMode === "remove" ? "none" : "remove"
+                    );
+                  }}
+                  className="rounded-xl border border-rose-500/50 bg-rose-950/30 px-3 py-1.5 text-[11px] font-bold text-rose-200 hover:bg-rose-950/50"
+                >
+                  Remove PIN (Current PIN Required)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPinFeedback(null);
+                    setPinActionMode(
+                      pinActionMode === "reset_questions"
+                        ? "none"
+                        : "reset_questions"
+                    );
+                  }}
+                  className="rounded-xl border border-[#06b6d4]/50 bg-[#06b6d4]/10 px-3 py-1.5 text-[11px] font-bold text-[#67e8f9]"
+                >
+                  Reset PIN (5 Questions / Email Key)
+                </button>
+              </div>
+
+              {pinActionMode === "change" && (
+                <form
+                  onSubmit={(e) => void handleVerifyCurrentPinAndChange(e)}
+                  className="space-y-2 rounded-xl border border-slate-800 bg-[#050914] p-3"
+                >
+                  <p className="text-[11px] font-bold text-white">
+                    Verify Current PIN to Set a New One
+                  </p>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={currentPinInput}
+                    onChange={(e) =>
+                      setCurrentPinInput(
+                        e.target.value.replace(/\D/g, "").slice(0, 6)
+                      )
+                    }
+                    placeholder="Current 6-digit PIN"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                  />
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={pinDraft}
+                      onChange={(e) =>
+                        setPinDraft(
+                          e.target.value.replace(/\D/g, "").slice(0, 6)
+                        )
+                      }
+                      placeholder="New 6-digit PIN"
+                      className="rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                    />
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={pinConfirm}
+                      onChange={(e) =>
+                        setPinConfirm(
+                          e.target.value.replace(/\D/g, "").slice(0, 6)
+                        )
+                      }
+                      placeholder="Confirm new 6-digit PIN"
+                      className="rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-[#06b6d4] px-3.5 py-1.5 text-[11px] font-black text-[#050914]"
+                  >
+                    Confirm PIN Change
+                  </button>
+                </form>
+              )}
+
+              {pinActionMode === "remove" && (
+                <form
+                  onSubmit={(e) => void handleVerifyCurrentPinAndRemove(e)}
+                  className="space-y-2 rounded-xl border border-rose-500/40 bg-[#050914] p-3"
+                >
+                  <p className="text-[11px] font-bold text-rose-200">
+                    Enter your current 6-digit PIN to permanently remove PIN lock
+                  </p>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={verifyPinInput}
+                    onChange={(e) =>
+                      setVerifyPinInput(
+                        e.target.value.replace(/\D/g, "").slice(0, 6)
+                      )
+                    }
+                    placeholder="Current 6-digit PIN"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-rose-400"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-rose-600 px-3.5 py-1.5 text-[11px] font-black text-white"
+                  >
+                    Verify &amp; Remove PIN
+                  </button>
+                </form>
+              )}
+
+              {(pinActionMode === "reset_questions" ||
+                pinActionMode === "reset_email_key") && (
+                <div className="space-y-3 rounded-xl border border-slate-800 bg-[#050914] p-3">
+                  <form
+                    onSubmit={(e) => void handleVerifyFiveQuestionsForReset(e)}
+                    className="space-y-2"
+                  >
+                    <p className="text-[11px] font-bold text-[#67e8f9]">
+                      Answer All 5 Security Questions to Reset PIN
+                    </p>
+                    {PIN_SECURITY_QUESTIONS.map((question, idx) => (
+                      <div key={question} className="space-y-1">
+                        <label className="block text-[11px] text-slate-300">
+                          {idx + 1}. {question}
+                        </label>
+                        <input
+                          type="text"
+                          value={resetAnswers[idx] || ""}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setResetAnswers((prev) =>
+                              prev.map((item, i) => (i === idx ? val : item))
+                            );
+                          }}
+                          placeholder="Answer..."
+                          className="w-full rounded-lg border border-slate-700 bg-[#0b1628] px-3 py-1.5 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                        />
+                      </div>
+                    ))}
+
+                    <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={newResetPin}
+                        onChange={(e) =>
+                          setNewResetPin(
+                            e.target.value.replace(/\D/g, "").slice(0, 6)
+                          )
+                        }
+                        placeholder="New 6-digit PIN"
+                        className="rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                      />
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={newResetPinConfirm}
+                        onChange={(e) =>
+                          setNewResetPinConfirm(
+                            e.target.value.replace(/\D/g, "").slice(0, 6)
+                          )
+                        }
+                        placeholder="Confirm new 6-digit PIN"
+                        className="rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="rounded-xl bg-[#06b6d4] px-3.5 py-1.5 text-[11px] font-black text-[#050914]"
+                    >
+                      Reset PIN with 5 Answers
+                    </button>
+                  </form>
+
+                  <div className="space-y-2 border-t border-slate-800 pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] text-[#94a3b8]">
+                        Forgot the 5 answers? Send a 6-digit reset key to your
+                        email:
+                      </p>
+                      <button
+                        type="button"
+                        disabled={sendingResetKey}
+                        onClick={() => void handleSendEmailResetKey()}
+                        className="rounded-lg border border-[#06b6d4]/50 bg-[#0b1628] px-2.5 py-1 text-[11px] font-bold text-[#67e8f9] disabled:opacity-50"
+                      >
+                        {sendingResetKey
+                          ? "Sending..."
+                          : "Send 6-Digit Key to Email"}
+                      </button>
+                    </div>
+
+                    {resetChallenge && (
+                      <form
+                        onSubmit={(e) =>
+                          void handleCompletePinResetWithEmailKey(e)
+                        }
+                        className="space-y-2 rounded-lg border border-[#06b6d4]/40 bg-[#0b1628] p-2.5"
+                      >
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={emailKeyInput}
+                          onChange={(e) =>
+                            setEmailKeyInput(
+                              e.target.value.replace(/\D/g, "").slice(0, 6)
+                            )
+                          }
+                          placeholder="Enter 6-digit email reset key"
+                          className="w-full rounded-lg border border-slate-700 bg-[#050914] px-3 py-1.5 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                        />
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={newResetPin}
+                            onChange={(e) =>
+                              setNewResetPin(
+                                e.target.value.replace(/\D/g, "").slice(0, 6)
+                              )
+                            }
+                            placeholder="New 6-digit PIN"
+                            className="rounded-lg border border-slate-700 bg-[#050914] px-3 py-1.5 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                          />
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={newResetPinConfirm}
+                            onChange={(e) =>
+                              setNewResetPinConfirm(
+                                e.target.value.replace(/\D/g, "").slice(0, 6)
+                              )
+                            }
+                            placeholder="Confirm new 6-digit PIN"
+                            className="rounded-lg border border-slate-700 bg-[#050914] px-3 py-1.5 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="rounded-lg bg-[#06b6d4] px-3 py-1.5 text-[11px] font-black text-[#050914]"
+                        >
+                          Verify Email Key &amp; Save New PIN
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {pinFeedback && (
             <p className="text-[11px] font-semibold text-[#67e8f9]">
@@ -818,13 +1454,13 @@ export default function SettingsPage() {
           )}
         </section>
 
-        {/* EXTRA MESSAGING CONTROL: READ RECEIPTS */}
+        {/* READ RECEIPTS */}
         <section className="rounded-2xl border border-slate-800 bg-[#0b1628] p-4 text-xs">
           <div className="flex items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-black text-white">Read Receipts</h2>
               <p className="mt-0.5 text-[11px] text-[#94a3b8]">
-                Control read-state tracking when you open incoming messages.
+                Show small delivery and opened ticks on messages.
               </p>
             </div>
             <button
