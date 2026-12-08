@@ -64,7 +64,7 @@ type PersonalChatAppearance = {
   textColor: string;
 };
 
-type FilterMode = "all" | "unread" | "starred";
+type FilterMode = "all" | "unread" | "starred" | "groups";
 
 type DeleteTarget =
   | { kind: "message_me"; id: string }
@@ -83,6 +83,39 @@ type ChatRequestState = {
   recipientId: string;
   status: "pending" | "accepted" | "declined";
   initialMessage?: string;
+};
+
+type GroupMemberItem = {
+  userId: string;
+  name: string;
+  handle: string;
+  avatarUrl: string | null;
+  role: "admin" | "member";
+  status: "active" | "invited";
+};
+
+type ChatGroupItem = {
+  id: string;
+  name: string;
+  description: string;
+  avatarUrl: string | null;
+  inviteCode: string;
+  createdBy: string;
+  membersCanEditInfo: boolean;
+  membersCanSendMedia: boolean;
+  myRole: "admin" | "member";
+  myStatus: "active" | "invited";
+  members: GroupMemberItem[];
+  lastMessageText: string;
+};
+
+type GroupChatMessageItem = {
+  id: string;
+  groupId: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  timeLabel: string;
 };
 
 const STORAGE_BUCKET = "message-media";
@@ -331,6 +364,12 @@ function parseTimestampMs(raw: unknown): number {
 
 function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function generateInviteCode(): string {
+  return `pj-${Math.random().toString(36).slice(2, 8)}-${Date.now()
+    .toString(36)
+    .slice(-4)}`;
 }
 
 function isAudioMedia(msg: PersistedChatMessage): boolean {
@@ -608,6 +647,7 @@ function buildPreviewFromMessage(msg: PersistedChatMessage): string {
 export default function MessagesPage() {
   const [supabase] = useState(() => createClient());
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [currentUserName, setCurrentUserName] = useState("You");
   const [messagePrivacy, setMessagePrivacy] = useState<MessagePrivacyMode>(
     "followers_or_following"
   );
@@ -653,8 +693,30 @@ export default function MessagesPage() {
   const [blockPromptTarget, setBlockPromptTarget] =
     useState<BlockPromptTarget>(null);
 
-  const [newMsgOpen, setNewMsgOpen] = useState(false);
-  const [newMsgQuery, setNewMsgQuery] = useState("");
+  // Top search icon drawer (live suggestions across friends & all POJAX users)
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  // Groups state (create group, QR & link instant join, invite/add accept, roles, settings)
+  const [groups, setGroups] = useState<ChatGroupItem[]>([]);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [groupChatOpen, setGroupChatOpen] = useState(false);
+  const [groupMessagesById, setGroupMessagesById] = useState<
+    Record<string, GroupChatMessageItem[]>
+  >({});
+  const [groupMessageInput, setGroupMessageInput] = useState("");
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [newGroupDesc, setNewGroupDesc] = useState("");
+  const [newGroupAvatar, setNewGroupAvatar] = useState("");
+  const [newGroupInviteIds, setNewGroupInviteIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [joinCodeInput, setJoinCodeInput] = useState("");
+  const [groupPanelTab, setGroupPanelTab] = useState<
+    "chat" | "members" | "invite" | "settings"
+  >("chat");
+  const [inviteFriendId, setInviteFriendId] = useState("");
 
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [chatNotice, setChatNotice] = useState<string | null>(null);
@@ -908,6 +970,134 @@ export default function MessagesPage() {
     };
   }, [supabase, currentUserId, activeStatusEnabled]);
 
+  const loadGroupsData = useCallback(
+    async (
+      authedId: string,
+      profileMap: Map<
+        string,
+        { name: string; handle: string; avatarUrl: string | null }
+      >
+    ) => {
+      const { data: groupRows } = await supabase
+        .from("chat_groups")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(100);
+
+      const { data: memberRows } = await supabase
+        .from("chat_group_members")
+        .select("*");
+
+      const { data: gMsgRows } = await supabase
+        .from("chat_group_messages")
+        .select("*")
+        .order("created_at", { ascending: true })
+        .limit(200);
+
+      const membersByGroup = new Map<
+        string,
+        Array<{
+          userId: string;
+          role: "admin" | "member";
+          status: "active" | "invited";
+        }>
+      >();
+
+      for (const m of memberRows || []) {
+        const mr = m as Record<string, unknown>;
+        const gid = String(mr.group_id || "");
+        const uid = String(mr.user_id || "");
+        if (!gid || !uid) continue;
+        const role: "admin" | "member" =
+          mr.role === "admin" ? "admin" : "member";
+        const status: "active" | "invited" =
+          mr.status === "invited" ? "invited" : "active";
+        const list = membersByGroup.get(gid) || [];
+        list.push({ userId: uid, role, status });
+        membersByGroup.set(gid, list);
+      }
+
+      const msgsByGroup: Record<string, GroupChatMessageItem[]> = {};
+      for (const gm of gMsgRows || []) {
+        const gr = gm as Record<string, unknown>;
+        const gid = String(gr.group_id || "");
+        const sid = String(gr.sender_id || "");
+        if (!gid) continue;
+        const ts = parseTimestampMs(gr.created_at);
+        const prof = profileMap.get(sid);
+        const item: GroupChatMessageItem = {
+          id: String(gr.id || `gmsg-${Date.now()}-${Math.random()}`),
+          groupId: gid,
+          senderId: sid,
+          senderName:
+            sid === authedId ? currentUserName : prof?.name || "Member",
+          text: String(gr.body || ""),
+          timeLabel: ts
+            ? new Date(ts).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              })
+            : "Now",
+        };
+        if (!msgsByGroup[gid]) msgsByGroup[gid] = [];
+        msgsByGroup[gid].push(item);
+      }
+      setGroupMessagesById(msgsByGroup);
+
+      const builtGroups: ChatGroupItem[] = [];
+      for (const g of groupRows || []) {
+        const gr = g as Record<string, unknown>;
+        const gid = String(gr.id || "");
+        if (!gid) continue;
+        const rawMembers = membersByGroup.get(gid) || [];
+        const myEntry = rawMembers.find((rm) => rm.userId === authedId);
+        if (!myEntry) continue;
+
+        const mappedMembers: GroupMemberItem[] = rawMembers.map((rm) => {
+          const p = profileMap.get(rm.userId);
+          return {
+            userId: rm.userId,
+            name:
+              rm.userId === authedId
+                ? currentUserName
+                : p?.name || "Member",
+            handle: p?.handle || "@user",
+            avatarUrl: p?.avatarUrl || null,
+            role: rm.role,
+            status: rm.status,
+          };
+        });
+
+        const latestGMsg =
+          msgsByGroup[gid]?.[msgsByGroup[gid].length - 1]?.text || "";
+
+        builtGroups.push({
+          id: gid,
+          name: String(gr.name || "Group Chat"),
+          description: String(gr.description || ""),
+          avatarUrl:
+            typeof gr.avatar_url === "string" && gr.avatar_url.trim()
+              ? gr.avatar_url.trim()
+              : null,
+          inviteCode: String(gr.invite_code || gid),
+          createdBy: String(gr.created_by || ""),
+          membersCanEditInfo: Boolean(gr.members_can_edit_info ?? false),
+          membersCanSendMedia: Boolean(gr.members_can_send_media ?? true),
+          myRole: myEntry.role,
+          myStatus: myEntry.status,
+          members: mappedMembers,
+          lastMessageText:
+            myEntry.status === "invited"
+              ? "Invited to join group"
+              : latestGMsg || "Group created",
+        });
+      }
+
+      setGroups(builtGroups);
+    },
+    [supabase, currentUserName]
+  );
+
   useEffect(() => {
     let active = true;
 
@@ -959,16 +1149,19 @@ export default function MessagesPage() {
         if (authedId) {
           const { data: myProfile } = await supabase
             .from("member_public_profiles")
-            .select("message_privacy")
+            .select("message_privacy, full_name, username")
             .eq("user_id", authedId)
             .maybeSingle();
 
-          if (active && myProfile && "message_privacy" in myProfile) {
-            setMessagePrivacy(
-              parsePrivacyMode(
-                (myProfile as Record<string, unknown>).message_privacy
-              )
-            );
+          if (active && myProfile) {
+            const mp = myProfile as Record<string, unknown>;
+            if ("message_privacy" in mp) {
+              setMessagePrivacy(parsePrivacyMode(mp.message_privacy));
+            }
+            const myName = String(
+              mp.full_name || mp.username || user?.email || "You"
+            ).trim();
+            if (myName) setCurrentUserName(myName);
           }
 
           const { data: followRows } = await supabase
@@ -1038,11 +1231,15 @@ export default function MessagesPage() {
 
         const baseNow = Date.now();
         const dedupedByUserId = new Map<string, UserThread>();
+        const profileLookup = new Map<
+          string,
+          { name: string; handle: string; avatarUrl: string | null }
+        >();
 
         for (const row of profileRows || []) {
           const r = row as Record<string, unknown>;
           const uid = String(r.user_id || r.id || "").trim();
-          if (!uid || uid === authedId) continue;
+          if (!uid) continue;
 
           const isPrivate = Boolean(r.is_private);
           const rawUsername = String(r.username || "")
@@ -1055,6 +1252,18 @@ export default function MessagesPage() {
             typeof r.avatar_url === "string" && r.avatar_url.trim()
               ? r.avatar_url.trim()
               : null;
+
+          profileLookup.set(uid, {
+            name: isPrivate ? "Private Account" : realName,
+            handle: isPrivate
+              ? "@private"
+              : rawUsername
+              ? `@${rawUsername}`
+              : "@user",
+            avatarUrl: isPrivate ? null : rawAvatar,
+          });
+
+          if (uid === authedId) continue;
 
           const lastLoginAt =
             parseTimestampMs(r.last_seen_at) ||
@@ -1092,35 +1301,15 @@ export default function MessagesPage() {
             previewText: "Start Conversation",
           };
 
-          const existing = dedupedByUserId.get(uid);
-          if (!existing) {
-            dedupedByUserId.set(uid, nextThread);
-          } else {
-            dedupedByUserId.set(uid, {
-              ...existing,
-              name: existing.name !== "User" ? existing.name : nextThread.name,
-              handle:
-                existing.handle !== "@user"
-                  ? existing.handle
-                  : nextThread.handle,
-              avatarUrl: existing.avatarUrl || nextThread.avatarUrl,
-              isOnline: existing.isOnline || nextThread.isOnline,
-              lastLoginAt: Math.max(
-                existing.lastLoginAt,
-                nextThread.lastLoginAt
-              ),
-            });
-          }
+          dedupedByUserId.set(uid, nextThread);
         }
 
         const mappedUsers = Array.from(dedupedByUserId.values());
-
         setThreads(mappedUsers);
-        if (mappedUsers.length > 0) {
-          setActiveUserId((prev) => prev || mappedUsers[0].userId);
-        }
 
         if (authedId) {
+          await loadGroupsData(authedId, profileLookup);
+
           const { data: msgRows, error: msgErr } = await supabase
             .from("messages")
             .select("*")
@@ -1194,7 +1383,12 @@ export default function MessagesPage() {
     return () => {
       active = false;
     };
-  }, [supabase, attachSignedUrlsToMessages, purgeExpired24hMessages]);
+  }, [
+    supabase,
+    attachSignedUrlsToMessages,
+    purgeExpired24hMessages,
+    loadGroupsData,
+  ]);
 
   useEffect(() => {
     if (!currentUserId) return;
@@ -1378,28 +1572,64 @@ export default function MessagesPage() {
     createSignedUrlForPath,
   ]);
 
-  const getConnectionTier = useCallback(
-    (peerId: string): "follow_back" | "one_way" | "none" => {
+  const getFollowState = useCallback(
+    (peerId: string): "friends" | "following" | "follow_back" | "none" => {
       const followsThem = followingIds.has(peerId);
       const followsMe = followerIds.has(peerId);
-      if (followsThem && followsMe) return "follow_back";
-      if (followsThem || followsMe) return "one_way";
+      if (followsThem && followsMe) return "friends";
+      if (followsThem) return "following";
+      if (followsMe) return "follow_back";
       return "none";
     },
     [followingIds, followerIds]
   );
 
+  async function handleFollowToggle(peerId: string) {
+    if (!currentUserId || peerId === currentUserId) return;
+    const alreadyFollowing = followingIds.has(peerId);
+
+    if (alreadyFollowing) {
+      await supabase
+        .from("follows")
+        .delete()
+        .eq("follower_id", currentUserId)
+        .eq("following_id", peerId);
+
+      setFollowingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(peerId);
+        return next;
+      });
+    } else {
+      await supabase.from("follows").upsert(
+        {
+          follower_id: currentUserId,
+          following_id: peerId,
+        },
+        { onConflict: "follower_id,following_id" }
+      );
+
+      setFollowingIds((prev) => {
+        const next = new Set(prev);
+        next.add(peerId);
+        return next;
+      });
+    }
+  }
+
   const canPeerSeeMyPrivateInfoAndStatus = useCallback(
     (peerId: string): boolean => {
+      const state = getFollowState(peerId);
+      if (state === "friends") return true;
       if (messagePrivacy === "followers_or_following") {
-        return followingIds.has(peerId) || followerIds.has(peerId);
+        return state === "following" || state === "follow_back";
       }
       const myRepliesToPeer = messages.filter(
         (m) => m.senderId === currentUserId && m.recipientId === peerId
       ).length;
       return myRepliesToPeer >= REQUIRED_REPLIES_FOR_EVERYONE_ACCESS;
     },
-    [messagePrivacy, followingIds, followerIds, messages, currentUserId]
+    [getFollowState, messagePrivacy, messages, currentUserId]
   );
 
   const enrichedThreads = useMemo(() => {
@@ -1420,42 +1650,88 @@ export default function MessagesPage() {
     });
   }, [threads, onlineUserIds, activeStatusEnabled, nowMs]);
 
+  const friendsList = useMemo(
+    () =>
+      enrichedThreads.filter(
+        (t) => followingIds.has(t.userId) && followerIds.has(t.userId)
+      ),
+    [enrichedThreads, followingIds, followerIds]
+  );
+
+  // Active direct conversations: friends or threads that have messages/requests
+  const activeThreads = useMemo(() => {
+    return enrichedThreads
+      .filter((t) => {
+        const isFriend =
+          followingIds.has(t.userId) && followerIds.has(t.userId);
+        const hasReq = Boolean(requestsByPeerId[t.userId]);
+        return t.messageCount > 0 || isFriend || hasReq;
+      })
+      .sort((a, b) => {
+        const aHasMsg = a.messageCount > 0 ? 1 : 0;
+        const bHasMsg = b.messageCount > 0 ? 1 : 0;
+        if (aHasMsg !== bHasMsg) return bHasMsg - aHasMsg;
+        if (a.lastMessageAt !== b.lastMessageAt) {
+          return b.lastMessageAt - a.lastMessageAt;
+        }
+        return b.lastLoginAt - a.lastLoginAt;
+      });
+  }, [enrichedThreads, followingIds, followerIds, requestsByPeerId]);
+
+  const visibleThreads = useMemo(() => {
+    if (filterMode === "unread") {
+      return activeThreads.filter((t) => t.unreadCount > 0);
+    }
+    if (filterMode === "starred") {
+      return activeThreads.filter((t) => t.starred);
+    }
+    return activeThreads;
+  }, [activeThreads, filterMode]);
+
+  const suggestedPeople = useMemo(() => {
+    return enrichedThreads
+      .filter((t) => !t.blocked && !(followingIds.has(t.userId) && followerIds.has(t.userId)))
+      .slice(0, 6);
+  }, [enrichedThreads, followingIds, followerIds]);
+
+  const liveSearchSuggestions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase().replace(/^@+/, "");
+    const pool = [...enrichedThreads].sort((a, b) => {
+      const aFriend =
+        followingIds.has(a.userId) && followerIds.has(a.userId) ? 1 : 0;
+      const bFriend =
+        followingIds.has(b.userId) && followerIds.has(b.userId) ? 1 : 0;
+      return bFriend - aFriend;
+    });
+    if (!q) return pool.slice(0, 8);
+    return pool.filter((t) => {
+      const parts = t.name.toLowerCase().split(/\s+/);
+      return (
+        parts.some((p) => p.startsWith(q)) ||
+        t.name.toLowerCase().includes(q) ||
+        t.handle.toLowerCase().includes(q)
+      );
+    });
+  }, [enrichedThreads, searchQuery, followingIds, followerIds]);
+
   const activeThread = useMemo(
     () => enrichedThreads.find((t) => t.userId === activeUserId) || null,
     [enrichedThreads, activeUserId]
   );
 
-  const sortedThreads = useMemo(() => {
-    return [...enrichedThreads].sort((a, b) => {
-      const aHasMsg = a.messageCount > 0 ? 1 : 0;
-      const bHasMsg = b.messageCount > 0 ? 1 : 0;
-      if (aHasMsg !== bHasMsg) return bHasMsg - aHasMsg;
-      if (a.lastMessageAt !== b.lastMessageAt) {
-        return b.lastMessageAt - a.lastMessageAt;
-      }
-      return b.lastLoginAt - a.lastLoginAt;
-    });
-  }, [enrichedThreads]);
-
-  const visibleThreads = useMemo(() => {
-    if (filterMode === "unread") {
-      return sortedThreads.filter((t) => t.unreadCount > 0);
-    }
-    if (filterMode === "starred") {
-      return sortedThreads.filter((t) => t.starred && t.messageCount > 0);
-    }
-    return sortedThreads;
-  }, [sortedThreads, filterMode]);
+  const activeGroup = useMemo(
+    () => groups.find((g) => g.id === activeGroupId) || null,
+    [groups, activeGroupId]
+  );
 
   const totalUnread = useMemo(
-    () => enrichedThreads.reduce((sum, t) => sum + t.unreadCount, 0),
-    [enrichedThreads]
+    () => activeThreads.reduce((sum, t) => sum + t.unreadCount, 0),
+    [activeThreads]
   );
 
   const favoriteMessageSendersCount = useMemo(
-    () =>
-      enrichedThreads.filter((t) => t.starred && t.messageCount > 0).length,
-    [enrichedThreads]
+    () => activeThreads.filter((t) => t.starred).length,
+    [activeThreads]
   );
 
   const threadMessages = useMemo(() => {
@@ -1475,11 +1751,6 @@ export default function MessagesPage() {
     bottomOfMessagesRef.current?.scrollIntoView({ behavior: "auto" });
   }, [chatOpen, activeThread, threadMessages.length]);
 
-  const activeConnectionTier = useMemo(() => {
-    if (!activeThread) return "none" as const;
-    return getConnectionTier(activeThread.userId);
-  }, [activeThread, getConnectionTier]);
-
   const activeRequest = useMemo(() => {
     if (!activeThread) return undefined;
     return requestsByPeerId[activeThread.userId];
@@ -1488,15 +1759,11 @@ export default function MessagesPage() {
   const requiresChatRequest = useMemo(() => {
     if (!activeThread || !currentUserId) return false;
     if (activeThread.blocked || activeThread.restricted) return false;
-    if (activeConnectionTier === "follow_back") return false;
+    const fState = getFollowState(activeThread.userId);
+    if (fState === "friends") return false;
     if (activeThread.messagePrivacy === "everyone") return false;
     return activeRequest?.status !== "accepted";
-  }, [
-    activeThread,
-    currentUserId,
-    activeConnectionTier,
-    activeRequest,
-  ]);
+  }, [activeThread, currentUserId, getFollowState, activeRequest]);
 
   const canPeerSeeMyDetails = useMemo(() => {
     if (!activeThread) return false;
@@ -1513,7 +1780,7 @@ export default function MessagesPage() {
       return "Sign in to send messages on POJAX.";
     }
     if (!activeThread) {
-      return "Select a person from the list or use + to start a new chat.";
+      return "Select a person from the list or search at the top to start a chat.";
     }
     if (activeThread.blocked) {
       return `You blocked ${activeThread.name}. Unblock in Settings to message.`;
@@ -1524,7 +1791,7 @@ export default function MessagesPage() {
     if (requiresChatRequest) {
       return activeRequest?.status === "pending" &&
         activeRequest.senderId === currentUserId
-        ? `Chat request sent to ${activeThread.name}. Waiting for them to accept.`
+        ? `Chat request sent to ${activeThread.name}.`
         : `Send a chat request to ${activeThread.name} to open this conversation.`;
     }
     return null;
@@ -1654,7 +1921,9 @@ export default function MessagesPage() {
     (userId: string) => {
       setActiveUserId(userId);
       setChatOpen(true);
+      setGroupChatOpen(false);
       setChatSettingsOpen(false);
+      setSearchOpen(false);
       setSelectedMsgId(null);
       setEditingMsgId(null);
       setChatNotice(null);
@@ -1663,6 +1932,388 @@ export default function MessagesPage() {
     },
     [markThreadAsRead]
   );
+
+  // GROUP CHAT ACTIONS
+  async function handleCreateGroup(e: React.FormEvent) {
+    e.preventDefault();
+    if (!currentUserId || !newGroupName.trim()) return;
+    const code = generateInviteCode();
+
+    const { data: created, error } = await supabase
+      .from("chat_groups")
+      .insert({
+        name: newGroupName.trim(),
+        description: newGroupDesc.trim(),
+        avatar_url: newGroupAvatar.trim() || null,
+        invite_code: code,
+        created_by: currentUserId,
+        members_can_edit_info: false,
+        members_can_send_media: true,
+      })
+      .select("*")
+      .single();
+
+    if (error || !created) return;
+    const gid = String((created as Record<string, unknown>).id);
+
+    const memberInserts: Array<{
+      group_id: string;
+      user_id: string;
+      role: "admin" | "member";
+      status: "active" | "invited";
+      invited_by: string | null;
+    }> = [
+      {
+        group_id: gid,
+        user_id: currentUserId,
+        role: "admin",
+        status: "active",
+        invited_by: null,
+      },
+    ];
+
+    for (const invitedUid of newGroupInviteIds) {
+      if (invitedUid && invitedUid !== currentUserId) {
+        memberInserts.push({
+          group_id: gid,
+          user_id: invitedUid,
+          role: "member",
+          status: "invited",
+          invited_by: currentUserId,
+        });
+      }
+    }
+
+    await supabase.from("chat_group_members").insert(memberInserts);
+
+    const builtMembers: GroupMemberItem[] = memberInserts.map((m) => {
+      const found = enrichedThreads.find((t) => t.userId === m.user_id);
+      return {
+        userId: m.user_id,
+        name: m.user_id === currentUserId ? currentUserName : found?.name || "Member",
+        handle: found?.handle || "@user",
+        avatarUrl: found?.avatarUrl || null,
+        role: m.role,
+        status: m.status,
+      };
+    });
+
+    const newItem: ChatGroupItem = {
+      id: gid,
+      name: newGroupName.trim(),
+      description: newGroupDesc.trim(),
+      avatarUrl: newGroupAvatar.trim() || null,
+      inviteCode: code,
+      createdBy: currentUserId,
+      membersCanEditInfo: false,
+      membersCanSendMedia: true,
+      myRole: "admin",
+      myStatus: "active",
+      members: builtMembers,
+      lastMessageText: "Group created",
+    };
+
+    setGroups((prev) => [newItem, ...prev]);
+    setNewGroupName("");
+    setNewGroupDesc("");
+    setNewGroupAvatar("");
+    setNewGroupInviteIds(new Set());
+    setCreateGroupOpen(false);
+    setActiveGroupId(gid);
+    setGroupPanelTab("chat");
+    setGroupChatOpen(true);
+  }
+
+  async function handleJoinGroupByCode(rawCode: string) {
+    if (!currentUserId) return;
+    const cleanCode = rawCode.trim();
+    if (!cleanCode) return;
+
+    const { data: gRow } = await supabase
+      .from("chat_groups")
+      .select("*")
+      .eq("invite_code", cleanCode)
+      .maybeSingle();
+
+    if (!gRow) {
+      setChatNotice("No group found for that invite link or QR code.");
+      return;
+    }
+
+    const gr = gRow as Record<string, unknown>;
+    const gid = String(gr.id);
+
+    await supabase.from("chat_group_members").upsert(
+      {
+        group_id: gid,
+        user_id: currentUserId,
+        role: "member",
+        status: "active",
+        invited_by: null,
+      },
+      { onConflict: "group_id,user_id" }
+    );
+
+    setGroups((prev) => {
+      const exists = prev.some((x) => x.id === gid);
+      if (exists) {
+        return prev.map((x) =>
+          x.id === gid ? { ...x, myStatus: "active" } : x
+        );
+      }
+      return [
+        {
+          id: gid,
+          name: String(gr.name || "Group Chat"),
+          description: String(gr.description || ""),
+          avatarUrl:
+            typeof gr.avatar_url === "string" ? gr.avatar_url : null,
+          inviteCode: String(gr.invite_code || cleanCode),
+          createdBy: String(gr.created_by || ""),
+          membersCanEditInfo: Boolean(gr.members_can_edit_info ?? false),
+          membersCanSendMedia: Boolean(gr.members_can_send_media ?? true),
+          myRole: "member",
+          myStatus: "active",
+          members: [
+            {
+              userId: currentUserId,
+              name: currentUserName,
+              handle: "@you",
+              avatarUrl: null,
+              role: "member",
+              status: "active",
+            },
+          ],
+          lastMessageText: "Joined via invite link / QR code",
+        },
+        ...prev,
+      ];
+    });
+
+    setJoinCodeInput("");
+    setActiveGroupId(gid);
+    setGroupPanelTab("chat");
+    setGroupChatOpen(true);
+    setChatNotice(`Joined ${String(gr.name || "group")}.`);
+  }
+
+  async function handleRespondGroupInvite(
+    groupId: string,
+    accept: boolean
+  ) {
+    if (!currentUserId) return;
+    if (accept) {
+      await supabase
+        .from("chat_group_members")
+        .update({ status: "active" })
+        .eq("group_id", groupId)
+        .eq("user_id", currentUserId);
+
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.id === groupId
+            ? {
+                ...g,
+                myStatus: "active",
+                lastMessageText: "Group active",
+                members: g.members.map((m) =>
+                  m.userId === currentUserId ? { ...m, status: "active" } : m
+                ),
+              }
+            : g
+        )
+      );
+      setActiveGroupId(groupId);
+      setGroupChatOpen(true);
+    } else {
+      await supabase
+        .from("chat_group_members")
+        .delete()
+        .eq("group_id", groupId)
+        .eq("user_id", currentUserId);
+
+      setGroups((prev) => prev.filter((g) => g.id !== groupId));
+      if (activeGroupId === groupId) {
+        setGroupChatOpen(false);
+        setActiveGroupId(null);
+      }
+    }
+  }
+
+  async function handleInviteFriendToGroup(e: React.FormEvent) {
+    e.preventDefault();
+    if (!currentUserId || !activeGroup || !inviteFriendId) return;
+    if (activeGroup.myRole !== "admin") return;
+
+    await supabase.from("chat_group_members").upsert(
+      {
+        group_id: activeGroup.id,
+        user_id: inviteFriendId,
+        role: "member",
+        status: "invited",
+        invited_by: currentUserId,
+      },
+      { onConflict: "group_id,user_id" }
+    );
+
+    const friend = enrichedThreads.find((t) => t.userId === inviteFriendId);
+    setGroups((prev) =>
+      prev.map((g) => {
+        if (g.id !== activeGroup.id) return g;
+        const without = g.members.filter((m) => m.userId !== inviteFriendId);
+        return {
+          ...g,
+          members: [
+            ...without,
+            {
+              userId: inviteFriendId,
+              name: friend?.name || "Member",
+              handle: friend?.handle || "@user",
+              avatarUrl: friend?.avatarUrl || null,
+              role: "member",
+              status: "invited",
+            },
+          ],
+        };
+      })
+    );
+    setInviteFriendId("");
+    setChatNotice(`Invited ${friend?.name || "person"} to accept joining.`);
+  }
+
+  async function handlePromoteMemberToAdmin(targetUid: string) {
+    if (!activeGroup || activeGroup.myRole !== "admin") return;
+    await supabase
+      .from("chat_group_members")
+      .update({ role: "admin" })
+      .eq("group_id", activeGroup.id)
+      .eq("user_id", targetUid);
+
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.id === activeGroup.id
+          ? {
+              ...g,
+              members: g.members.map((m) =>
+                m.userId === targetUid ? { ...m, role: "admin" } : m
+              ),
+            }
+          : g
+      )
+    );
+  }
+
+  async function handleRemoveMemberFromGroup(targetUid: string) {
+    if (!activeGroup || activeGroup.myRole !== "admin") return;
+    await supabase
+      .from("chat_group_members")
+      .delete()
+      .eq("group_id", activeGroup.id)
+      .eq("user_id", targetUid);
+
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.id === activeGroup.id
+          ? {
+              ...g,
+              members: g.members.filter((m) => m.userId !== targetUid),
+            }
+          : g
+      )
+    );
+  }
+
+  async function handleLeaveGroup(groupId: string) {
+    if (!currentUserId) return;
+    await supabase
+      .from("chat_group_members")
+      .delete()
+      .eq("group_id", groupId)
+      .eq("user_id", currentUserId);
+
+    setGroups((prev) => prev.filter((g) => g.id !== groupId));
+    if (activeGroupId === groupId) {
+      setGroupChatOpen(false);
+      setActiveGroupId(null);
+    }
+  }
+
+  async function handleToggleGroupAdminSetting(
+    field: "members_can_edit_info" | "members_can_send_media"
+  ) {
+    if (!activeGroup || activeGroup.myRole !== "admin") return;
+    const nextVal =
+      field === "members_can_edit_info"
+        ? !activeGroup.membersCanEditInfo
+        : !activeGroup.membersCanSendMedia;
+
+    await supabase
+      .from("chat_groups")
+      .update({ [field]: nextVal })
+      .eq("id", activeGroup.id);
+
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.id === activeGroup.id
+          ? {
+              ...g,
+              membersCanEditInfo:
+                field === "members_can_edit_info"
+                  ? nextVal
+                  : g.membersCanEditInfo,
+              membersCanSendMedia:
+                field === "members_can_send_media"
+                  ? nextVal
+                  : g.membersCanSendMedia,
+            }
+          : g
+      )
+    );
+  }
+
+  async function handleSendGroupMessage(e: React.FormEvent) {
+    e.preventDefault();
+    if (!currentUserId || !activeGroup || !groupMessageInput.trim()) return;
+    if (activeGroup.myStatus !== "active") return;
+
+    const text = groupMessageInput.trim();
+    setGroupMessageInput("");
+
+    const { data: inserted } = await supabase
+      .from("chat_group_messages")
+      .insert({
+        group_id: activeGroup.id,
+        sender_id: currentUserId,
+        body: text,
+      })
+      .select("*")
+      .single();
+
+    const newMsg: GroupChatMessageItem = {
+      id: String(
+        (inserted as Record<string, unknown> | null)?.id || `g-${Date.now()}`
+      ),
+      groupId: activeGroup.id,
+      senderId: currentUserId,
+      senderName: currentUserName,
+      text,
+      timeLabel: new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+    };
+
+    setGroupMessagesById((prev) => ({
+      ...prev,
+      [activeGroup.id]: [...(prev[activeGroup.id] || []), newMsg],
+    }));
+
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.id === activeGroup.id ? { ...g, lastMessageText: text } : g
+      )
+    );
+  }
 
   function toggleStar(userId: string) {
     setThreads((prev) =>
@@ -2272,19 +2923,6 @@ export default function MessagesPage() {
     setPinError("Incorrect 6-digit PIN.");
   }
 
-  const newChatMatches = useMemo(() => {
-    const q = newMsgQuery.trim().toLowerCase().replace(/^@+/, "");
-    if (!q) return sortedThreads;
-    return sortedThreads.filter((t) => {
-      const nameParts = t.name.toLowerCase().split(/\s+/);
-      return (
-        nameParts.some((part) => part.startsWith(q)) ||
-        t.name.toLowerCase().includes(q) ||
-        t.handle.toLowerCase().includes(q)
-      );
-    });
-  }, [sortedThreads, newMsgQuery]);
-
   const selectedMessage = useMemo(
     () => messages.find((m) => m.id === selectedMsgId) || null,
     [messages, selectedMsgId]
@@ -2367,8 +3005,333 @@ export default function MessagesPage() {
       style={{ backgroundColor: appearance.bgColor }}
       className="min-h-screen text-white transition-colors"
     >
-      {!chatOpen ? (
-        /* VIEW 1: PEOPLE LIST */
+      {groupChatOpen && activeGroup ? (
+        /* GROUP CHAT VIEW (MEMBERS, INVITE LINK & QR, ADMIN VS MEMBER SETTINGS, LEAVE) */
+        <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-[#0b1628] px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupChatOpen(false);
+                  setGroupPanelTab("chat");
+                }}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-[#050914] text-xs font-black text-white"
+              >
+                &lt;
+              </button>
+              <AvatarCircle
+                name={activeGroup.name}
+                avatarUrl={activeGroup.avatarUrl}
+                sizeClassName="h-9 w-9"
+              />
+              <div className="min-w-0">
+                <p className="truncate text-xs font-black text-white">
+                  {activeGroup.name}
+                </p>
+                <p className="truncate text-[10px] text-[#94a3b8]">
+                  {
+                    activeGroup.members.filter((m) => m.status === "active")
+                      .length
+                  }{" "}
+                  members • {activeGroup.myRole === "admin" ? "Admin" : "Member"}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1">
+              {(["chat", "members", "invite", "settings"] as const).map(
+                (tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setGroupPanelTab(tab)}
+                    className={`rounded-full px-2.5 py-1 text-[10px] font-bold capitalize ${
+                      groupPanelTab === tab
+                        ? "bg-[#06b6d4] text-[#050914]"
+                        : "border border-slate-700 bg-[#050914] text-slate-300"
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+
+          {activeGroup.myStatus === "invited" ? (
+            <div className="m-4 space-y-3 rounded-2xl border border-[#06b6d4]/40 bg-[#0b1628] p-4 text-xs">
+              <p className="text-sm font-black text-white">
+                Group Invite: {activeGroup.name}
+              </p>
+              {activeGroup.description && (
+                <p className="text-[#94a3b8]">{activeGroup.description}</p>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleRespondGroupInvite(activeGroup.id, true)
+                  }
+                  className="rounded-xl bg-[#06b6d4] px-4 py-2 text-xs font-black text-[#050914]"
+                >
+                  Accept &amp; Join Group
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleRespondGroupInvite(activeGroup.id, false)
+                  }
+                  className="rounded-xl border border-slate-700 bg-[#050914] px-4 py-2 text-xs font-bold text-slate-300"
+                >
+                  Decline
+                </button>
+              </div>
+            </div>
+          ) : groupPanelTab === "members" ? (
+            <div className="flex-1 space-y-2 overflow-y-auto p-4 text-xs">
+              <p className="font-black text-white">
+                Group Members (Visible to Everyone)
+              </p>
+              {activeGroup.members.map((m) => (
+                <div
+                  key={m.userId}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b1628] px-3 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <AvatarCircle
+                      name={m.name}
+                      avatarUrl={m.avatarUrl}
+                      sizeClassName="h-8 w-8"
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate font-bold text-white">{m.name}</p>
+                      <p className="truncate text-[10px] text-[#67e8f9]">
+                        {m.role === "admin" ? "Admin" : "Member"}
+                        {m.status === "invited" ? " • Invited" : ""}
+                      </p>
+                    </div>
+                  </div>
+
+                  {activeGroup.myRole === "admin" &&
+                    m.userId !== currentUserId && (
+                      <div className="flex items-center gap-1.5">
+                        {m.role !== "admin" && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handlePromoteMemberToAdmin(m.userId)
+                            }
+                            className="rounded-lg border border-[#06b6d4]/50 bg-[#050914] px-2 py-1 text-[10px] font-bold text-[#67e8f9]"
+                          >
+                            Make Admin
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleRemoveMemberFromGroup(m.userId)
+                          }
+                          className="rounded-lg border border-rose-500/40 bg-[#050914] px-2 py-1 text-[10px] font-bold text-rose-300"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    )}
+                </div>
+              ))}
+            </div>
+          ) : groupPanelTab === "invite" ? (
+            <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+              <div className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
+                <p className="font-black text-white">
+                  Invite Link &amp; QR Code (Instant Join)
+                </p>
+                <p className="text-[11px] text-[#94a3b8]">
+                  Anyone who opens this link or scans this QR code joins
+                  immediately with no admin approval needed.
+                </p>
+                <p className="break-all rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 font-mono text-[11px] text-[#67e8f9]">
+                  {typeof window !== "undefined"
+                    ? `${window.location.origin}/messages?join=${activeGroup.inviteCode}`
+                    : `/messages?join=${activeGroup.inviteCode}`}
+                </p>
+                <div className="flex items-center gap-3 pt-1">
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=140x140&data=${encodeURIComponent(
+                      typeof window !== "undefined"
+                        ? `${window.location.origin}/messages?join=${activeGroup.inviteCode}`
+                        : activeGroup.inviteCode
+                    )}`}
+                    alt="Group QR code"
+                    className="h-28 w-28 rounded-xl border border-slate-700 bg-white p-1"
+                  />
+                  <div className="space-y-1.5 text-[11px] text-[#94a3b8]">
+                    <p className="font-bold text-white">
+                      Code: {activeGroup.inviteCode}
+                    </p>
+                    <p>Scan with camera or share link to join right away.</p>
+                  </div>
+                </div>
+              </div>
+
+              {activeGroup.myRole === "admin" && (
+                <form
+                  onSubmit={(e) => void handleInviteFriendToGroup(e)}
+                  className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5"
+                >
+                  <p className="font-black text-white">
+                    Invite Friend (Person Accepts to Join)
+                  </p>
+                  <div className="flex gap-2">
+                    <select
+                      value={inviteFriendId}
+                      onChange={(e) => setInviteFriendId(e.target.value)}
+                      className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white"
+                    >
+                      <option value="">Select friend to invite...</option>
+                      {friendsList.map((fr) => (
+                        <option key={fr.userId} value={fr.userId}>
+                          {fr.name} ({fr.handle})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="submit"
+                      className="rounded-xl bg-[#06b6d4] px-3.5 py-2 text-[11px] font-black text-[#050914]"
+                    >
+                      Invite
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          ) : groupPanelTab === "settings" ? (
+            <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+              <div className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
+                <p className="font-black text-white">
+                  {activeGroup.name} — Group Details
+                </p>
+                <p className="text-[#94a3b8]">
+                  {activeGroup.description || "No group description."}
+                </p>
+              </div>
+
+              {activeGroup.myRole === "admin" ? (
+                <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
+                  <p className="font-black text-[#67e8f9]">
+                    Admin-Only Settings
+                  </p>
+                  <div className="flex items-center justify-between">
+                    <span>Allow members to edit group info</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleToggleGroupAdminSetting(
+                          "members_can_edit_info"
+                        )
+                      }
+                      className="rounded-full bg-[#050914] px-3 py-1 text-[11px] font-bold text-[#67e8f9]"
+                    >
+                      {activeGroup.membersCanEditInfo ? "On" : "Admin Only"}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Allow members to share media</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleToggleGroupAdminSetting(
+                          "members_can_send_media"
+                        )
+                      }
+                      className="rounded-full bg-[#050914] px-3 py-1 text-[11px] font-bold text-[#67e8f9]"
+                    >
+                      {activeGroup.membersCanSendMedia ? "On" : "Off"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
+                  <p className="font-black text-white">Member Settings</p>
+                  <p className="text-[11px] text-[#94a3b8]">
+                    Member media sharing:{" "}
+                    {activeGroup.membersCanSendMedia ? "Enabled" : "Disabled"}
+                  </p>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleLeaveGroup(activeGroup.id)}
+                className="w-full rounded-xl border border-rose-500/50 bg-rose-950/30 py-2.5 text-xs font-black text-rose-200 hover:bg-rose-950/60"
+              >
+                Leave Group
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex-1 space-y-2.5 overflow-y-auto p-4 text-xs">
+                {(groupMessagesById[activeGroup.id] || []).length === 0 ? (
+                  <p className="py-10 text-center text-[#94a3b8]">
+                    No group messages yet in {activeGroup.name}.
+                  </p>
+                ) : (
+                  (groupMessagesById[activeGroup.id] || []).map((gm) => {
+                    const mine = gm.senderId === currentUserId;
+                    return (
+                      <div
+                        key={gm.id}
+                        className={`flex flex-col ${
+                          mine ? "items-end" : "items-start"
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[85%] space-y-1 rounded-2xl px-3.5 py-2 ${
+                            mine
+                              ? "bg-[#0e4f63] font-semibold text-white"
+                              : "bg-[#0b1628] text-white"
+                          }`}
+                        >
+                          {!mine && (
+                            <p className="text-[10px] font-black text-[#67e8f9]">
+                              {gm.senderName}
+                            </p>
+                          )}
+                          <p>{gm.text}</p>
+                          <p className="text-right text-[10px] opacity-75">
+                            {gm.timeLabel}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <form
+                onSubmit={(e) => void handleSendGroupMessage(e)}
+                className="flex shrink-0 gap-2 border-t border-slate-800 bg-[#0b1628] px-3 py-2.5"
+              >
+                <input
+                  type="text"
+                  value={groupMessageInput}
+                  onChange={(e) => setGroupMessageInput(e.target.value)}
+                  placeholder={`Message ${activeGroup.name}...`}
+                  className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-[#06b6d4] px-4 py-2 text-xs font-black text-[#050914]"
+                >
+                  Send
+                </button>
+              </form>
+            </>
+          )}
+        </div>
+      ) : !chatOpen ? (
+        /* VIEW 1: PEOPLE & GROUPS LIST */
         <div className="mx-auto max-w-2xl pb-24">
           <div
             style={{ backgroundColor: appearance.bgColor }}
@@ -2383,24 +3346,51 @@ export default function MessagesPage() {
                 <span>Messages</span>
               </Link>
 
-              <Link
-                href="/settings"
-                title="Settings"
-                aria-label="Settings"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  className="h-4 w-4"
-                  aria-hidden="true"
+              <div className="flex items-center gap-2">
+                {/* ICON-ONLY SEARCH BUTTON UP TOP (NO WORD) */}
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen((prev) => !prev)}
+                  aria-label="Search"
+                  title="Search"
+                  className={`flex h-10 w-10 items-center justify-center rounded-full border transition ${
+                    searchOpen
+                      ? "border-[#06b6d4] bg-[#06b6d4] text-[#050914]"
+                      : "border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4] hover:text-[#67e8f9]"
+                  }`}
                 >
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-                </svg>
-              </Link>
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    className="h-4 w-4"
+                    aria-hidden="true"
+                  >
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m20 20-3.5-3.5" />
+                  </svg>
+                </button>
+
+                <Link
+                  href="/settings"
+                  title="Settings"
+                  aria-label="Settings"
+                  className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-[#06b6d4] hover:text-[#67e8f9]"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    className="h-4 w-4"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                  </svg>
+                </Link>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2 px-4 pb-3">
@@ -2440,19 +3430,34 @@ export default function MessagesPage() {
                   ? ` (${favoriteMessageSendersCount})`
                   : ""}
               </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode("groups")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
+                  filterMode === "groups"
+                    ? "bg-[#06b6d4] text-[#050914]"
+                    : "border border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
+                }`}
+              >
+                Groups{groups.length >= 1 ? ` (${groups.length})` : ""}
+              </button>
             </div>
           </div>
 
-          {newMsgOpen && (
+          {/* LIVE SEARCH SUGGESTIONS (FRIENDS & ALL POJAX USERS) */}
+          {searchOpen && (
             <section className="space-y-3 border-b border-slate-800 bg-[#0b1628] px-4 py-3.5">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-black text-white">
-                  Start Conversation
-                </h2>
+                <span className="text-xs font-black text-white">
+                  Live People Suggestions
+                </span>
                 <button
                   type="button"
-                  onClick={() => setNewMsgOpen(false)}
-                  className="rounded-full border border-slate-700 bg-[#050914] px-3 py-1 text-xs font-bold text-slate-300"
+                  onClick={() => {
+                    setSearchOpen(false);
+                    setSearchQuery("");
+                  }}
+                  className="rounded-full border border-slate-700 bg-[#050914] px-3 py-1 text-[11px] font-bold text-slate-300"
                 >
                   Close
                 </button>
@@ -2460,157 +3465,430 @@ export default function MessagesPage() {
 
               <input
                 type="text"
-                value={newMsgQuery}
-                onChange={(e) => setNewMsgQuery(e.target.value)}
-                placeholder="Search name (e.g. Ba) or @username..."
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Type name or @username for live suggestions..."
                 className="w-full rounded-xl border border-slate-700 bg-[#050914] px-3.5 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
               />
 
-              <div className="max-h-48 space-y-1 overflow-y-auto">
-                {newChatMatches.length === 0 ? (
+              <div className="max-h-64 space-y-1.5 overflow-y-auto">
+                {liveSearchSuggestions.length === 0 ? (
                   <p className="py-3 text-xs text-[#94a3b8]">
-                    No profiles matched &ldquo;{newMsgQuery}&rdquo;.
+                    No POJAX users matched &ldquo;{searchQuery}&rdquo;.
                   </p>
                 ) : (
-                  newChatMatches.map((person) => (
-                    <button
-                      key={person.userId}
-                      type="button"
-                      onClick={() => {
-                        openPersonChat(person.userId);
-                        setNewMsgOpen(false);
-                      }}
-                      className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-[#050914]"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <AvatarCircle
-                          name={person.name}
-                          avatarUrl={person.avatarUrl}
-                          sizeClassName="h-8 w-8"
-                        />
-                        <div>
-                          <p className="text-xs font-bold text-white">
-                            {person.name}
-                          </p>
-                          <p className="text-[11px] text-[#06b6d4]">
-                            {person.handle}
-                          </p>
+                  liveSearchSuggestions.map((person) => {
+                    const fState = getFollowState(person.userId);
+                    return (
+                      <div
+                        key={person.userId}
+                        className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-[#050914]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openPersonChat(person.userId)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                        >
+                          <AvatarCircle
+                            name={person.name}
+                            avatarUrl={person.avatarUrl}
+                            sizeClassName="h-8 w-8"
+                          />
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-bold text-white">
+                              {person.name}
+                            </p>
+                            <p className="truncate text-[10px] text-[#06b6d4]">
+                              {person.handle}
+                              {fState === "friends" ? " • Friends" : ""}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleFollowToggle(person.userId)}
+                            className={`rounded-lg px-2.5 py-1 text-[10px] font-black ${
+                              fState === "friends"
+                                ? "border border-[#06b6d4]/50 bg-[#050914] text-[#67e8f9]"
+                                : fState === "following"
+                                ? "border border-slate-700 bg-[#050914] text-slate-300"
+                                : "bg-[#06b6d4] text-[#050914]"
+                            }`}
+                          >
+                            {fState === "friends"
+                              ? "Friends"
+                              : fState === "following"
+                              ? "Following"
+                              : fState === "follow_back"
+                              ? "Follow Back"
+                              : "Follow"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => openPersonChat(person.userId)}
+                            className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[10px] font-bold text-white hover:border-[#06b6d4]"
+                          >
+                            Chat
+                          </button>
                         </div>
                       </div>
-                      <span className="text-xs font-bold text-[#06b6d4]">
-                        Chat
-                      </span>
-                    </button>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </section>
           )}
 
-          <div className="divide-y divide-slate-800/80">
-            {loadingUsers ? (
-              <p className="py-10 text-center text-xs text-[#94a3b8]">
-                Loading people...
-              </p>
-            ) : visibleThreads.length === 0 ? (
-              <div className="space-y-2 py-10 text-center text-xs text-[#94a3b8]">
-                <p>No people found in this filter yet.</p>
-                <Link
-                  href="/explore"
-                  className="inline-block font-bold text-[#06b6d4] underline"
-                >
-                  Explore People
-                </Link>
-              </div>
-            ) : (
-              visibleThreads.map((person) => {
-                const hasUnread = person.unreadCount >= 1;
-                const canSeePeerDetails = canPeerSeeMyPrivateInfoAndStatus(
-                  person.userId
-                );
-                const incomingReq = requestsByPeerId[person.userId];
-                const hasPendingIncomingReq =
-                  incomingReq?.status === "pending" &&
-                  incomingReq.senderId === person.userId;
+          {chatNotice && (
+            <div className="mx-4 mt-3 flex items-center justify-between rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-[11px] text-[#67e8f9]">
+              <span>{chatNotice}</span>
+              <button
+                type="button"
+                onClick={() => setChatNotice(null)}
+                className="font-bold text-slate-300 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
-                return (
-                  <div
-                    key={person.userId}
-                    className="flex items-center justify-between gap-2 px-4 py-3 transition hover:bg-[#0b1628]/70"
+          {filterMode === "groups" ? (
+            /* GROUPS TAB: CREATE GROUP, JOIN VIA LINK/QR, PARTICIPATING GROUPS */
+            <div className="space-y-4 px-4 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-black text-white">Group Chats</h2>
+                <button
+                  type="button"
+                  onClick={() => setCreateGroupOpen((prev) => !prev)}
+                  className="rounded-xl bg-[#06b6d4] px-3.5 py-1.5 text-xs font-black text-[#050914] hover:bg-[#67e8f9]"
+                >
+                  {createGroupOpen ? "Close" : "Create Group"}
+                </button>
+              </div>
+
+              {createGroupOpen && (
+                <form
+                  onSubmit={(e) => void handleCreateGroup(e)}
+                  className="space-y-2.5 rounded-2xl border border-slate-800 bg-[#0b1628] p-4 text-xs"
+                >
+                  <p className="font-black text-white">New Group Details</p>
+                  <input
+                    type="text"
+                    required
+                    value={newGroupName}
+                    onChange={(e) => setNewGroupName(e.target.value)}
+                    placeholder="Group name..."
+                    className="w-full rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                  />
+                  <input
+                    type="text"
+                    value={newGroupDesc}
+                    onChange={(e) => setNewGroupDesc(e.target.value)}
+                    placeholder="Group description / details..."
+                    className="w-full rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                  />
+                  <input
+                    type="text"
+                    value={newGroupAvatar}
+                    onChange={(e) => setNewGroupAvatar(e.target.value)}
+                    placeholder="Group image URL (optional)..."
+                    className="w-full rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                  />
+
+                  {friendsList.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <p className="text-[11px] font-bold text-slate-300">
+                        Invite Friends (they accept to join)
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {friendsList.map((fr) => {
+                          const selected = newGroupInviteIds.has(fr.userId);
+                          return (
+                            <button
+                              key={fr.userId}
+                              type="button"
+                              onClick={() => {
+                                setNewGroupInviteIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(fr.userId)) {
+                                    next.delete(fr.userId);
+                                  } else {
+                                    next.add(fr.userId);
+                                  }
+                                  return next;
+                                });
+                              }}
+                              className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                                selected
+                                  ? "bg-[#06b6d4] text-[#050914]"
+                                  : "border border-slate-700 bg-[#050914] text-slate-300"
+                              }`}
+                            >
+                              {fr.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-[#06b6d4] px-4 py-2 text-xs font-black text-[#050914]"
                   >
-                    <button
-                      type="button"
-                      onClick={() => openPersonChat(person.userId)}
-                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    Create Group &amp; Get Link / QR
+                  </button>
+                </form>
+              )}
+
+              {/* INSTANT JOIN VIA INVITE LINK OR QR CODE */}
+              <div className="flex gap-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3 text-xs">
+                <input
+                  type="text"
+                  value={joinCodeInput}
+                  onChange={(e) => setJoinCodeInput(e.target.value)}
+                  placeholder="Enter group code from link or QR..."
+                  className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-1.5 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleJoinGroupByCode(joinCodeInput)}
+                  className="shrink-0 rounded-xl border border-[#06b6d4]/50 bg-[#050914] px-3 py-1.5 text-[11px] font-black text-[#67e8f9]"
+                >
+                  Join Now
+                </button>
+              </div>
+
+              {groups.length === 0 ? (
+                <p className="rounded-2xl border border-slate-800 bg-[#0b1628] p-6 text-center text-xs text-[#94a3b8]">
+                  You have not joined or created any groups yet. Create a group
+                  above or join with an invite link or QR code.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {groups.map((grp) => (
+                    <div
+                      key={grp.id}
+                      onClick={() => {
+                        setActiveGroupId(grp.id);
+                        setGroupPanelTab("chat");
+                        setGroupChatOpen(true);
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setActiveGroupId(grp.id);
+                          setGroupPanelTab("chat");
+                          setGroupChatOpen(true);
+                        }
+                      }}
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5 transition hover:border-[#06b6d4]/60"
                     >
-                      <div className="relative shrink-0">
+                      <div className="flex min-w-0 items-center gap-3">
                         <AvatarCircle
-                          name={person.name}
-                          avatarUrl={
-                            canSeePeerDetails ? person.avatarUrl : null
-                          }
+                          name={grp.name}
+                          avatarUrl={grp.avatarUrl}
                           sizeClassName="h-11 w-11"
                         />
-                        {activeStatusEnabled && canSeePeerDetails && (
-                          <span
-                            title={person.isOnline ? "Online" : "Offline"}
-                            className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
-                              person.isOnline
-                                ? "bg-emerald-400"
-                                : "bg-amber-300"
-                            }`}
-                          />
-                        )}
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="min-w-0">
                           <p className="truncate text-xs font-black text-white">
-                            {person.name}
+                            {grp.name}
                           </p>
-                          {hasPendingIncomingReq && (
-                            <span className="shrink-0 rounded-full bg-[#06b6d4]/20 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
-                              Request
-                            </span>
+                          <p className="truncate text-[11px] text-[#94a3b8]">
+                            {grp.lastMessageText}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-[#050914] px-2.5 py-1 text-[10px] font-bold text-[#67e8f9]">
+                        {grp.myStatus === "invited"
+                          ? "Invited"
+                          : grp.myRole === "admin"
+                          ? "Admin"
+                          : "Member"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            /* DIRECT CONVERSATIONS + SUGGESTED PEOPLE FOR NEW ACCOUNTS */
+            <div className="divide-y divide-slate-800/80">
+              {loadingUsers ? (
+                <p className="py-10 text-center text-xs text-[#94a3b8]">
+                  Loading...
+                </p>
+              ) : visibleThreads.length === 0 ? (
+                <div className="space-y-4 px-4 py-6 text-xs">
+                  <div className="space-y-1 text-center text-[#94a3b8]">
+                    <p className="font-bold text-white">
+                      Your messages list is empty
+                    </p>
+                    <p>
+                      Follow people you may know—once they follow back you become
+                      friends. You can also message anyone directly and unlock
+                      extra details after 3 replies.
+                    </p>
+                  </div>
+
+                  {suggestedPeople.length > 0 && (
+                    <div className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
+                      <p className="text-xs font-black text-white">
+                        People You May Know
+                      </p>
+                      <div className="divide-y divide-slate-800/70">
+                        {suggestedPeople.map((person) => {
+                          const fState = getFollowState(person.userId);
+                          return (
+                            <div
+                              key={person.userId}
+                              className="flex items-center justify-between gap-2 py-2.5"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => openPersonChat(person.userId)}
+                                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                              >
+                                <AvatarCircle
+                                  name={person.name}
+                                  avatarUrl={person.avatarUrl}
+                                  sizeClassName="h-9 w-9"
+                                />
+                                <div className="min-w-0">
+                                  <p className="truncate text-xs font-bold text-white">
+                                    {person.name}
+                                  </p>
+                                  <p className="truncate text-[10px] text-[#06b6d4]">
+                                    {person.handle}
+                                  </p>
+                                </div>
+                              </button>
+
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleFollowToggle(person.userId)
+                                  }
+                                  className={`rounded-lg px-2.5 py-1 text-[10px] font-black ${
+                                    fState === "following"
+                                      ? "border border-slate-700 bg-[#050914] text-slate-300"
+                                      : "bg-[#06b6d4] text-[#050914]"
+                                  }`}
+                                >
+                                  {fState === "following"
+                                    ? "Following"
+                                    : fState === "follow_back"
+                                    ? "Follow Back"
+                                    : "Follow"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openPersonChat(person.userId)}
+                                  className="rounded-lg border border-slate-700 bg-[#050914] px-2.5 py-1 text-[10px] font-bold text-white"
+                                >
+                                  Message
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                visibleThreads.map((person) => {
+                  const hasUnread = person.unreadCount >= 1;
+                  const canSeePeerDetails = canPeerSeeMyPrivateInfoAndStatus(
+                    person.userId
+                  );
+                  const fState = getFollowState(person.userId);
+                  const incomingReq = requestsByPeerId[person.userId];
+                  const hasPendingIncomingReq =
+                    incomingReq?.status === "pending" &&
+                    incomingReq.senderId === person.userId;
+
+                  return (
+                    <div
+                      key={person.userId}
+                      className="flex items-center justify-between gap-2 px-4 py-3 transition hover:bg-[#0b1628]/70"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openPersonChat(person.userId)}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      >
+                        <div className="relative shrink-0">
+                          <AvatarCircle
+                            name={person.name}
+                            avatarUrl={
+                              canSeePeerDetails ? person.avatarUrl : null
+                            }
+                            sizeClassName="h-11 w-11"
+                          />
+                          {activeStatusEnabled && canSeePeerDetails && (
+                            <span
+                              title={person.isOnline ? "Online" : "Offline"}
+                              className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
+                                person.isOnline
+                                  ? "bg-emerald-400"
+                                  : "bg-amber-300"
+                              }`}
+                            />
                           )}
                         </div>
-                        <p
-                          className={`mt-0.5 truncate text-[11px] ${
-                            hasUnread
-                              ? "font-bold text-white"
-                              : "font-normal text-[#94a3b8]"
-                          }`}
-                        >
-                          {hasPendingIncomingReq && incomingReq.initialMessage
-                            ? `Request: ${incomingReq.initialMessage}`
-                            : person.previewText}
-                        </p>
-                      </div>
-                    </button>
 
-                    {hasUnread && (
-                      <span className="min-w-6 shrink-0 rounded-full bg-[#06b6d4] px-2 py-0.5 text-center text-[10px] font-black text-[#050914]">
-                        {person.unreadCount}
-                      </span>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate text-xs font-black text-white">
+                              {person.name}
+                            </p>
+                            {fState === "friends" && (
+                              <span className="shrink-0 rounded-full bg-[#06b6d4]/15 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
+                                Friends
+                              </span>
+                            )}
+                            {hasPendingIncomingReq && (
+                              <span className="shrink-0 rounded-full bg-[#06b6d4]/20 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
+                                Request
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`mt-0.5 truncate text-[11px] ${
+                              hasUnread
+                                ? "font-bold text-white"
+                                : "font-normal text-[#94a3b8]"
+                            }`}
+                          >
+                            {hasPendingIncomingReq && incomingReq.initialMessage
+                              ? `Request: ${incomingReq.initialMessage}`
+                              : person.previewText}
+                          </p>
+                        </div>
+                      </button>
 
-          <button
-            type="button"
-            onClick={() => setNewMsgOpen((prev) => !prev)}
-            aria-label="Start Conversation"
-            title="Start Conversation"
-            className="fixed bottom-5 right-5 z-30 flex h-12 w-12 items-center justify-center rounded-full bg-[#06b6d4] text-2xl font-black text-[#050914] shadow-lg transition hover:bg-[#67e8f9]"
-          >
-            +
-          </button>
+                      {hasUnread && (
+                        <span className="min-w-6 shrink-0 rounded-full bg-[#06b6d4] px-2 py-0.5 text-center text-[10px] font-black text-[#050914]">
+                          {person.unreadCount}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
       ) : (
-        /* VIEW 2: OPEN CHAT THREAD */
+        /* VIEW 2: OPEN DIRECT CHAT THREAD */
         <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
           <ChatTopBar
             recipientName={activeThread?.name || "User"}
@@ -2674,6 +3952,23 @@ export default function MessagesPage() {
                   Close
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => void handleFollowToggle(activeThread.userId)}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
+              >
+                <span>Connection Status</span>
+                <span className="text-[11px] font-bold text-[#67e8f9]">
+                  {getFollowState(activeThread.userId) === "friends"
+                    ? "Friends"
+                    : getFollowState(activeThread.userId) === "following"
+                    ? "Following"
+                    : getFollowState(activeThread.userId) === "follow_back"
+                    ? "Follow Back"
+                    : "Follow"}
+                </span>
+              </button>
 
               <Link
                 href="/settings"
@@ -2751,7 +4046,6 @@ export default function MessagesPage() {
             </div>
           )}
 
-          {/* INCOMING CHAT REQUEST ACCEPT / DECLINE BAR */}
           {activeThread &&
             activeRequest?.status === "pending" &&
             activeRequest.senderId === activeThread.userId && (
@@ -2793,7 +4087,6 @@ export default function MessagesPage() {
               </div>
             )}
 
-          {/* OUTGOING CHAT REQUEST COMPOSER WHEN CONNECTION / PRIVACY REQUIRES REQUEST */}
           {activeThread &&
             requiresChatRequest &&
             !(
@@ -2808,11 +4101,7 @@ export default function MessagesPage() {
                   Request to Open Chat with {activeThread.name}
                 </p>
                 <p className="text-[11px] text-[#94a3b8]">
-                  {activeConnectionTier === "follow_back"
-                    ? "Follow back is active."
-                    : activeConnectionTier === "one_way"
-                    ? "One-way follow requires a chat request to open messaging."
-                    : "No connection yet—send a chat request first."}
+                  Send a chat request or follow back to become friends.
                 </p>
                 <div className="flex gap-2">
                   <input
@@ -3237,7 +4526,6 @@ export default function MessagesPage() {
         </div>
       )}
 
-      {/* BLOCK PERSON CHOICE: BLOCK ONLY VS BLOCK & PERMANENTLY DELETE CONVERSATION */}
       {blockPromptTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4">
           <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-4 text-xs shadow-2xl">
