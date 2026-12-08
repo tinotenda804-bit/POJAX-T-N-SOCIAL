@@ -1224,7 +1224,6 @@ export default function MessagesPage() {
   ]);
 
   const enrichedThreads = useMemo(() => {
-    const refTime = nowMs || Date.now();
     return threads.map((t) => {
       if (!activeStatusEnabled) {
         return { ...t, isOnline: false };
@@ -1233,14 +1232,14 @@ export default function MessagesPage() {
       const recentHeartbeat =
         t.isOnline &&
         t.lastLoginAt > 0 &&
-        refTime - t.lastLoginAt <= ONLINE_WINDOW_MS;
+        nowMs > 0 &&
+        nowMs - t.lastLoginAt <= ONLINE_WINDOW_MS;
       return {
         ...t,
         isOnline: inPresenceChannel || recentHeartbeat,
       };
     });
   }, [threads, onlineUserIds, activeStatusEnabled, nowMs]);
-
   const activeThread = useMemo(
     () => enrichedThreads.find((t) => t.userId === activeUserId) || null,
     [enrichedThreads, activeUserId]
