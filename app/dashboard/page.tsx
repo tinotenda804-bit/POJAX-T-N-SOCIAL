@@ -6,7 +6,7 @@ import DashboardShell from "@/components/dashboard/DashboardShell";
 import FeedTimeline from "@/components/dashboard/FeedTimeline";
 import LiveStudioModal from "@/components/dashboard/LiveStudioModal";
 import PostComposerModal from "@/components/dashboard/PostComposerModal";
-import SeeMiSection from "@/components/dashboard/SeeMiSection";
+import SeeMiBoard from "@/components/SeeMiBoard";
 import {
   fetchAuthenticatedDashboardUser,
   fetchSuggestedGroups,
@@ -88,9 +88,6 @@ export default function DashboardPage() {
     description: string;
   } | null>(null);
   const [feedRefreshKey, setFeedRefreshKey] = useState(0);
-  const [statusMessageToast, setStatusMessageToast] = useState<string | null>(
-    null
-  );
 
   useEffect(() => {
     const supabase = createClient();
@@ -232,7 +229,10 @@ export default function DashboardPage() {
         (payload) => {
           const nextRow = payload.new as Record<string, unknown>;
           const oldRow = payload.old as Record<string, unknown>;
-          if (!Boolean(oldRow.is_read ?? false) && Boolean(nextRow.is_read ?? false)) {
+          if (
+            !Boolean(oldRow.is_read ?? false) &&
+            Boolean(nextRow.is_read ?? false)
+          ) {
             setUnreadNotifications((prev) => Math.max(0, prev - 1));
           }
         }
@@ -341,55 +341,6 @@ export default function DashboardPage() {
     router.replace("/login");
   }
 
-  async function handleStatusReplyToMessages(payload: {
-    recipientId: string;
-    recipientName: string;
-    statusPreviewText: string;
-    statusMediaType: "text" | "image" | "video";
-    statusMediaUrl: string | null;
-    replyText: string;
-  }) {
-    if (!user) return;
-    const supabase = createClient();
-
-    await supabase.from("member_notifications").insert({
-      recipient_id: payload.recipientId,
-      actor_id: user.id,
-      notification_type: "seemi_reply",
-      message: `${user.displayName} replied to your SEE MI (${payload.statusPreviewText}): "${payload.replyText}"`,
-      is_read: false,
-    });
-
-    try {
-      const existing = JSON.parse(
-        localStorage.getItem("pojax_seemi_message_replies") || "[]"
-      );
-      existing.unshift({
-        id: `msg-${Date.now()}`,
-        fromUserId: user.id,
-        fromUserName: user.displayName,
-        toUserId: payload.recipientId,
-        toUserName: payload.recipientName,
-        statusPreviewText: payload.statusPreviewText,
-        statusMediaType: payload.statusMediaType,
-        statusMediaUrl: payload.statusMediaUrl,
-        replyText: payload.replyText,
-        createdAt: new Date().toISOString(),
-      });
-      localStorage.setItem(
-        "pojax_seemi_message_replies",
-        JSON.stringify(existing)
-      );
-    } catch {
-      // Ignore storage errors
-    }
-
-    setStatusMessageToast(
-      `Reply sent to ${payload.recipientName}'s Messages with status thumbnail.`
-    );
-    setTimeout(() => setStatusMessageToast(null), 4000);
-  }
-
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#050914] text-cyan-400">
@@ -418,12 +369,6 @@ export default function DashboardPage() {
       onOpenServiceInfo={(service) => setServiceModal(service)}
     >
       <div className="mx-auto max-w-2xl space-y-4 font-normal">
-        {statusMessageToast && (
-          <div className="rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-4 py-2.5 text-xs font-normal text-cyan-200">
-            {statusMessageToast}
-          </div>
-        )}
-
         {/* 1. Clean Single-Bar "WHAT'S ON YOUR MIND......." Button (No Extra Buttons Underneath) */}
         <section aria-label="Create a post">
           <button
@@ -435,12 +380,11 @@ export default function DashboardPage() {
           </button>
         </section>
 
-        {/* 2. SEE MI 24-Hour Status Row */}
-        <SeeMiSection
-          currentUserId={user.id}
-          currentUserName={user.displayName}
-          currentUserAvatar={user.avatarUrl}
-          onStatusReplyToMessages={handleStatusReplyToMessages}
+        {/* 2. SEE MI Horizontal Circle Board (24h auto-delete, privacy controls, one-tap viewer) */}
+        <SeeMiBoard
+          userId={user.id}
+          myName={user.displayName}
+          myAvatar={user.avatarUrl}
         />
 
         {/* 3. Home Mixed Discovery Feed (Mixes Old & New Posts, Videos & Reels) */}
