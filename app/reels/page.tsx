@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
+import { resolveAllowedMentionUserIds } from "@/lib/mentions-and-profiles";
 
 type Reaction =
   | "like"
@@ -15,6 +16,13 @@ type Reaction =
 
 type ReelVisibility = "public" | "followers" | "friends" | "only_me";
 type FeedFilter = "all" | "following" | "saved";
+
+type CreatorProfileInfo = {
+  name: string;
+  username: string;
+  avatar: string | null;
+  isPrivate: boolean;
+};
 
 type Reel = {
   id: string;
@@ -30,6 +38,7 @@ type Reel = {
   display_name: string;
   username: string;
   avatar_url: string | null;
+  is_private_account: boolean;
   reaction_count: number;
   comment_count: number;
   my_reaction: Reaction | null;
@@ -46,8 +55,22 @@ type ReelComment = {
   created_at: string;
   display_name: string;
   username?: string;
+  is_private_account?: boolean;
   like_count: number;
   liked_by_me: boolean;
+};
+
+type MentionCandidate = {
+  userId: string;
+  displayName: string;
+  username: string;
+  isPrivate: boolean;
+};
+
+type ActiveMentionQuery = {
+  startIndex: number;
+  endIndex: number;
+  query: string;
 };
 
 const REACTIONS: {
@@ -84,6 +107,8 @@ const REPORT_REASONS = [
 ];
 
 const MAX_VIDEO_SIZE = 50 * 1024 * 1024;
+const LOW_INVENTORY_THRESHOLD = 4;
+const TWO_YEARS_MS = 2 * 365 * 24 * 60 * 60 * 1000;
 
 function isPlaceholderName(value: string | null | undefined): boolean {
   if (!value) return true;
@@ -120,6 +145,42 @@ function pickRealName(params: {
   }
 
   return `User ${uid.slice(0, 6)}`;
+}
+
+function resolveAccountPrivacy(
+  uid: string,
+  priv: Record<string, unknown>,
+  pub: Record<string, unknown>,
+  cachedPrivateIds: Set<string>
+): boolean {
+  const explicitFlags = [
+    priv.is_private,
+    priv.private_account,
+    priv.is_private_account,
+    pub.is_private,
+    pub.private_account,
+    pub.is_private_account,
+  ];
+
+  for (const flag of explicitFlags) {
+    if (typeof flag === "boolean") return flag;
+    if (typeof flag === "string") {
+      const normalized = flag.trim().toLowerCase();
+      if (normalized === "true" || normalized === "private") return true;
+      if (normalized === "false" || normalized === "public") return false;
+    }
+  }
+
+  const visibilityValue = String(
+    priv.privacy || priv.account_visibility || pub.privacy || ""
+  )
+    .trim()
+    .toLowerCase();
+  if (visibilityValue === "private" || visibilityValue === "only_me") {
+    return true;
+  }
+
+  return cachedPrivateIds.has(uid);
 }
 
 function parseVideoMeta(raw: string | null): {
@@ -173,43 +234,177 @@ function encodeVideoMeta(
   return trimmed ? `${meta} ${trimmed}` : meta;
 }
 
-function formatPostAge(iso: string): string {
-  const sec = Math.max(
-    1,
-    Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
-  );
+function formatCompactAge(iso: string): string {
+  const createdAt = new Date(iso);
+  const createdMs = createdAt.getTime();
+  if (Number.isNaN(createdMs)) return "";
+
+  const diffMs = Math.max(0, Date.now() - createdMs);
+
+  // Switch to the real posted date after 2 years
+  if (diffMs >= TWO_YEARS_MS) {
+    return createdAt.toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  }
+
+  const sec = Math.floor(diffMs / 1000);
   if (sec < 60) return "Just now";
+
   const mins = Math.floor(sec / 60);
-  if (mins < 60) return `${mins}m ago`;
+  if (mins < 60) return `${mins}m`;
+
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
+  if (hrs < 24) return `${hrs}h`;
+
   const days = Math.floor(hrs / 24);
-  return `${days}d ago`;
+  if (days < 7) return `${days}d`;
+
+  const weeks = Math.floor(days / 7);
+  if (days < 30) return `${weeks}w`;
+
+  const months = Math.max(1, Math.floor(days / 30));
+  if (months < 24) return `${months}mo`;
+
+  return createdAt.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
 }
 
-function interleaveMixedReels(items: Reel[]): Reel[] {
-  if (items.length <= 2) return items;
-  const newerHalf = items.slice(0, Math.ceil(items.length / 2));
-  const olderHalf = items.slice(Math.ceil(items.length / 2)).reverse();
-  const mixed: Reel[] = [];
-  const maxLen = Math.max(newerHalf.length, olderHalf.length);
+function createSeededRandom(seed: number): () => number {
+  let state = seed >>> 0 || 133742;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 0xffffffff;
+  };
+}
 
-  for (let i = 0; i < maxLen; i++) {
-    if (newerHalf[i]) mixed.push(newerHalf[i]);
-    if (olderHalf[i]) mixed.push(olderHalf[i]);
+function seededShuffle<T>(items: T[], seed: number): T[] {
+  const copy = [...items];
+  const rand = createSeededRandom(seed);
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
   }
-  return mixed;
+  return copy;
+}
+
+function spaceOutAuthors(items: Reel[], seed: number): Reel[] {
+  if (items.length <= 2) return items;
+
+  const remaining = [...items];
+  const result: Reel[] = [];
+  const rand = createSeededRandom(seed ^ 0x9e3779b9);
+
+  while (remaining.length > 0) {
+    const recentAuthors = new Set<string>();
+    for (
+      let back = 1;
+      back <= 2 && result.length - back >= 0;
+      back++
+    ) {
+      recentAuthors.add(result[result.length - back].user_id);
+    }
+
+    const nonRecentIndices = remaining
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => !recentAuthors.has(item.user_id));
+
+    if (nonRecentIndices.length > 0) {
+      const pickPos = Math.floor(rand() * nonRecentIndices.length);
+      const chosen = nonRecentIndices[pickPos];
+      result.push(chosen.item);
+      remaining.splice(chosen.index, 1);
+    } else {
+      result.push(remaining.shift() as Reel);
+    }
+  }
+
+  return result;
+}
+
+function applyShuffleRotation(
+  items: Reel[],
+  sessionSeed: number,
+  currentUserId: string
+): Reel[] {
+  if (items.length <= 1) return items;
+
+  const unlikedItems = items.filter(
+    (item) => !item.my_reaction || item.user_id === currentUserId
+  );
+  const reactedItems = items.filter(
+    (item) => Boolean(item.my_reaction) && item.user_id !== currentUserId
+  );
+
+  // Suppress already-reacted reels unless inventory is low, with full fallback to all items
+  const pool =
+    unlikedItems.length >= LOW_INVENTORY_THRESHOLD
+      ? unlikedItems
+      : unlikedItems.length > 0
+      ? [
+          ...seededShuffle(unlikedItems, sessionSeed),
+          ...seededShuffle(reactedItems, sessionSeed + 17),
+        ]
+      : items;
+
+  const shuffled = seededShuffle(pool, sessionSeed);
+  return spaceOutAuthors(shuffled, sessionSeed);
+}
+
+function extractMentionTokens(text: string): string[] {
+  if (!text) return [];
+  const matches = text.match(/@[A-Za-z0-9_.-]+/g) ?? [];
+  return Array.from(
+    new Set(
+      matches
+        .map((token) => token.replace(/^@+/, "").trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+}
+
+function getMentionHandle(candidate: MentionCandidate): string {
+  const cleanUsername = candidate.username.trim().replace(/^@+/, "");
+  if (cleanUsername) return cleanUsername;
+  return candidate.displayName.trim().replace(/\s+/g, "_");
+}
+
+function findActiveMentionQuery(
+  text: string,
+  caretPos?: number | null
+): ActiveMentionQuery | null {
+  const endIndex =
+    typeof caretPos === "number" && caretPos >= 0 ? caretPos : text.length;
+  const beforeCaret = text.slice(0, endIndex);
+  const match = beforeCaret.match(/(?:^|\s)@([A-Za-z0-9_.-]*)$/);
+  if (!match) return null;
+
+  const fullMatch = match[0];
+  const leadingSpaceOffset = fullMatch.startsWith("@") ? 0 : 1;
+  const startIndex = beforeCaret.length - fullMatch.length + leadingSpaceOffset;
+
+  return {
+    startIndex,
+    endIndex,
+    query: (match[1] ?? "").toLowerCase(),
+  };
 }
 
 function renderTextWithMentions(
   text: string,
   mentionTargets: { label: string; userId: string }[],
+  allowedMentionIds: Set<string>,
   onNavigate?: () => void
 ) {
   if (!text) return null;
 
   const sorted = [...mentionTargets]
-    .filter((t) => t.label && t.userId)
+    .filter((t) => t.label && t.userId && allowedMentionIds.has(t.userId))
     .sort((a, b) => b.label.length - a.label.length);
 
   const tokens = text.split(/(@[^\s@]+(?:\s+[^\s@]+)?)/g);
@@ -232,7 +427,8 @@ function renderTextWithMentions(
       return (
         <Link
           key={idx}
-          href={`/member/${matched.userId}`}
+          href={`/profile/${matched.userId}`}
+          onPointerDown={onNavigate}
           onClick={onNavigate}
           className="font-bold text-sky-400 underline-offset-2 hover:text-sky-300 hover:underline"
         >
@@ -242,7 +438,7 @@ function renderTextWithMentions(
     }
 
     return (
-      <span key={idx} className="font-semibold text-sky-400">
+      <span key={idx} className="font-semibold text-white/70">
         {part}
       </span>
     );
@@ -254,12 +450,20 @@ export default function ReelsPage() {
 
   const [userId, setUserId] = useState("");
   const [myName, setMyName] = useState("");
+  const [sessionSeed, setSessionSeed] = useState<number>(424242);
+
+  useEffect(() => {
+    setSessionSeed(Math.floor(Math.random() * 900000) + 100000);
+  }, []);
+
   const [reels, setReels] = useState<Reel[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [activeReel, setActiveReel] = useState("");
   const [playing, setPlaying] = useState(true);
+  // Always starts OFF and resets when leaving or navigating away
+  const [autoScroll, setAutoScroll] = useState(false);
 
   const [muted, setMuted] = useState(false);
 
@@ -284,6 +488,20 @@ export default function ReelsPage() {
     displayName: string;
   } | null>(null);
   const [commentsLoading, setCommentsLoading] = useState(false);
+  const [allowedMentionIds, setAllowedMentionIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [knownProfiles, setKnownProfiles] = useState<
+    Record<string, MentionCandidate>
+  >({});
+
+  const [activeMentionQuery, setActiveMentionQuery] =
+    useState<ActiveMentionQuery | null>(null);
+  const [autocompleteCandidates, setAutocompleteCandidates] = useState<
+    MentionCandidate[]
+  >([]);
+  const [autocompleteLoading, setAutocompleteLoading] = useState(false);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   const [menuReel, setMenuReel] = useState<Reel | null>(null);
   const [audienceReel, setAudienceReel] = useState<Reel | null>(null);
@@ -307,6 +525,7 @@ export default function ReelsPage() {
   const stopAllVideosOnExit = useCallback(() => {
     isLeavingRef.current = true;
     setPlaying(false);
+    setAutoScroll(false);
 
     const domVideos = Array.from(document.querySelectorAll("video"));
     const trackedVideos = Object.values(videoRefs.current).filter(
@@ -365,19 +584,22 @@ export default function ReelsPage() {
 
   const fetchCreatorProfilesMap = useCallback(
     async (ids: string[]) => {
-      const map = new Map<
-        string,
-        { name: string; username: string; avatar: string | null }
-      >();
+      const map = new Map<string, CreatorProfileInfo>();
       if (ids.length === 0) return map;
 
       let cachedNames: Record<string, string> = {};
+      let cachedPrivateIds = new Set<string>();
       try {
         cachedNames = JSON.parse(
           localStorage.getItem("pojax_member_names") || "{}"
         );
+        const rawPriv: string[] = JSON.parse(
+          localStorage.getItem("pojax_private_profiles") || "[]"
+        );
+        cachedPrivateIds = new Set(rawPriv);
       } catch {
         cachedNames = {};
+        cachedPrivateIds = new Set();
       }
 
       const [privRes, pubRes] = await Promise.all([
@@ -400,6 +622,8 @@ export default function ReelsPage() {
         if (id) pubById.set(id, row);
       }
 
+      const nextPrivateIds = new Set<string>(cachedPrivateIds);
+
       for (const uid of ids) {
         const priv = privById.get(uid) ?? {};
         const pub = pubById.get(uid) ?? {};
@@ -421,6 +645,10 @@ export default function ReelsPage() {
           email: priv.email as string | undefined,
         });
 
+        const isPrivate = resolveAccountPrivacy(uid, priv, pub, cachedPrivateIds);
+        if (isPrivate) nextPrivateIds.add(uid);
+        else nextPrivateIds.delete(uid);
+
         const avatar =
           (priv.avatar_url as string | undefined) ||
           (pub.avatar_url as string | undefined) ||
@@ -430,14 +658,32 @@ export default function ReelsPage() {
           name: resolvedName,
           username,
           avatar,
+          isPrivate,
         });
         cachedNames[uid] = resolvedName;
       }
+
+      setKnownProfiles((prev) => {
+        const next = { ...prev };
+        for (const [uid, info] of map.entries()) {
+          next[uid] = {
+            userId: uid,
+            displayName: info.name,
+            username: info.username,
+            isPrivate: info.isPrivate,
+          };
+        }
+        return next;
+      });
 
       try {
         localStorage.setItem(
           "pojax_member_names",
           JSON.stringify(cachedNames)
+        );
+        localStorage.setItem(
+          "pojax_private_profiles",
+          JSON.stringify(Array.from(nextPrivateIds))
         );
       } catch {
         // Ignore storage errors
@@ -447,6 +693,176 @@ export default function ReelsPage() {
     },
     [supabase]
   );
+
+  const syncAllowedMentions = useCallback(
+    async (
+      viewerId: string,
+      texts: string[],
+      profilesById: Record<string, MentionCandidate>
+    ) => {
+      if (!viewerId) return new Set<string>();
+
+      const joinedText = texts.filter(Boolean).join("\n");
+      const tokens = extractMentionTokens(joinedText);
+      if (tokens.length === 0) {
+        setAllowedMentionIds(new Set());
+        return new Set<string>();
+      }
+
+      const candidateUserIds = Object.values(profilesById)
+        .filter((profile) => {
+          const cleanName = profile.displayName.toLowerCase().replace(/\s+/g, "");
+          const cleanUsername = profile.username.toLowerCase().replace(/^@+/, "");
+          return tokens.some(
+            (token) =>
+              (cleanUsername &&
+                (cleanUsername === token || cleanUsername.startsWith(token))) ||
+              (cleanName &&
+                (cleanName === token ||
+                  cleanName.startsWith(token) ||
+                  profile.displayName.toLowerCase().includes(token)))
+          );
+        })
+        .map((p) => p.userId);
+
+      if (candidateUserIds.length === 0) {
+        setAllowedMentionIds(new Set());
+        return new Set<string>();
+      }
+
+      try {
+        const resolvedIds = await resolveAllowedMentionUserIds(supabase, {
+          text: joinedText,
+          actorId: viewerId,
+        });
+        const allowedSet = new Set<string>(
+          (resolvedIds ?? []).filter(
+            (id) =>
+              id !== viewerId &&
+              candidateUserIds.includes(id) &&
+              !profilesById[id]?.isPrivate
+          )
+        );
+        setAllowedMentionIds(allowedSet);
+        return allowedSet;
+      } catch {
+        const fallbackSet = new Set<string>(
+          candidateUserIds.filter(
+            (id) => id !== viewerId && !profilesById[id]?.isPrivate
+          )
+        );
+        setAllowedMentionIds(fallbackSet);
+        return fallbackSet;
+      }
+    },
+    [supabase]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function computeAutocomplete() {
+      if (!commentsOpen || !userId || !activeMentionQuery) {
+        setAutocompleteCandidates([]);
+        setAutocompleteLoading(false);
+        return;
+      }
+
+      setAutocompleteLoading(true);
+
+      const pool = Object.values(knownProfiles).filter(
+        (p) => p.userId !== userId && !p.isPrivate
+      );
+
+      const matching = pool.filter((candidate) => {
+        if (!activeMentionQuery.query) return true;
+        const handle = getMentionHandle(candidate).toLowerCase();
+        const displayLower = candidate.displayName.toLowerCase();
+        const displayCompact = displayLower.replace(/\s+/g, "");
+        return (
+          handle.includes(activeMentionQuery.query) ||
+          displayLower.includes(activeMentionQuery.query) ||
+          displayCompact.includes(activeMentionQuery.query)
+        );
+      });
+
+      if (matching.length === 0) {
+        if (!cancelled) {
+          setAutocompleteCandidates([]);
+          setAutocompleteLoading(false);
+        }
+        return;
+      }
+
+      const probeText = matching
+        .map((candidate) => `@${getMentionHandle(candidate)}`)
+        .join(" ");
+
+      try {
+        const allowedIds = await resolveAllowedMentionUserIds(supabase, {
+          text: probeText,
+          actorId: userId,
+        });
+        if (cancelled) return;
+        const allowedSet = new Set(allowedIds ?? []);
+        setAutocompleteCandidates(
+          matching.filter((c) => allowedSet.has(c.userId)).slice(0, 6)
+        );
+      } catch {
+        if (!cancelled) {
+          setAutocompleteCandidates(matching.slice(0, 6));
+        }
+      } finally {
+        if (!cancelled) {
+          setAutocompleteLoading(false);
+        }
+      }
+    }
+
+    computeAutocomplete();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [commentsOpen, userId, activeMentionQuery, knownProfiles, supabase]);
+
+  function handleCommentInputChange(
+    e: React.ChangeEvent<HTMLInputElement>
+  ) {
+    const nextVal = e.target.value;
+    setCommentText(nextVal);
+    setActiveMentionQuery(findActiveMentionQuery(nextVal, e.target.selectionEnd));
+  }
+
+  function handleSelectMentionCandidate(candidate: MentionCandidate) {
+    const handle = getMentionHandle(candidate);
+    const insertion = `@${handle} `;
+
+    if (activeMentionQuery) {
+      const before = commentText.slice(0, activeMentionQuery.startIndex);
+      const after = commentText.slice(activeMentionQuery.endIndex);
+      const updated = `${before}${insertion}${after}`;
+      setCommentText(updated);
+      setActiveMentionQuery(null);
+      setAutocompleteCandidates([]);
+
+      const nextCursorPos = before.length + insertion.length;
+      requestAnimationFrame(() => {
+        const inputEl = commentInputRef.current;
+        if (inputEl) {
+          inputEl.focus();
+          inputEl.setSelectionRange(nextCursorPos, nextCursorPos);
+        }
+      });
+    } else {
+      setCommentText(
+        (prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${insertion}`
+      );
+      setActiveMentionQuery(null);
+      setAutocompleteCandidates([]);
+      commentInputRef.current?.focus();
+    }
+  }
 
   const loadReels = useCallback(
     async (
@@ -623,6 +1039,7 @@ export default function ReelsPage() {
           display_name: displayName,
           username: creatorInfo?.username || "",
           avatar_url: creatorInfo?.avatar || null,
+          is_private_account: Boolean(creatorInfo?.isPrivate),
           reaction_count: itemReactions.length,
           comment_count:
             item.source === "reels"
@@ -634,58 +1051,274 @@ export default function ReelsPage() {
         });
       }
 
-      const ordered = focusReelId
-        ? [
-            ...prepared.filter((r) => r.id === focusReelId),
-            ...interleaveMixedReels(
-              prepared.filter((r) => r.id !== focusReelId)
-            ),
-          ]
-        : interleaveMixedReels(prepared);
+      setReels(prepared);
 
-      setReels(ordered);
-
-      if (focusReelId && ordered.some((r) => r.id === focusReelId)) {
+      if (focusReelId && prepared.some((r) => r.id === focusReelId)) {
         setActiveReel(focusReelId);
         setPlaying(true);
-      } else if (ordered.length > 0) {
-        setActiveReel((prev) => prev || ordered[0].id);
+      } else if (prepared.length > 0) {
+        setActiveReel((prev) => prev || prepared[0].id);
       }
     },
     [supabase, fetchCreatorProfilesMap, resolveMediaUrl]
   );
 
-  const visibleReels = reels.filter((reel) => {
-    if (feedFilter === "following" && !reel.following && reel.user_id !== userId) {
-      return false;
-    }
-    if (feedFilter === "saved" && !reel.saved) {
-      return false;
-    }
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      reel.display_name.toLowerCase().includes(q) ||
-      reel.username.toLowerCase().includes(q) ||
-      reel.caption.toLowerCase().includes(q)
-    );
-  });
+  // Preserves the active sessionSeed rotation & author spacing across Realtime updates
+  const rotatedReels = useMemo(
+    () => applyShuffleRotation(reels, sessionSeed, userId),
+    [reels, sessionSeed, userId]
+  );
 
-  const jumpToNextReel = useCallback(() => {
-    const idx = visibleReels.findIndex((r) => r.id === activeReel);
-    if (idx === -1 || idx >= visibleReels.length - 1) return;
-    const nextReel = visibleReels[idx + 1];
-    const targetEl = document.querySelector(`[data-reel-id="${nextReel.id}"]`);
-    if (targetEl) {
-      targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
-      setActiveReel(nextReel.id);
+  const visibleReels = useMemo(() => {
+    return rotatedReels.filter((reel) => {
+      if (
+        feedFilter === "following" &&
+        !reel.following &&
+        reel.user_id !== userId
+      ) {
+        return false;
+      }
+      if (feedFilter === "saved" && !reel.saved) {
+        return false;
+      }
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        reel.display_name.toLowerCase().includes(q) ||
+        reel.username.toLowerCase().includes(q) ||
+        reel.caption.toLowerCase().includes(q)
+      );
+    });
+  }, [rotatedReels, feedFilter, userId, searchQuery]);
+
+  useEffect(() => {
+    if (!userId) return;
+    const allTexts = [
+      ...reels.map((r) => r.caption),
+      ...comments.map((c) => c.content),
+    ];
+    syncAllowedMentions(userId, allTexts, knownProfiles);
+  }, [userId, reels, comments, knownProfiles, syncAllowedMentions]);
+
+  useEffect(() => {
+    if (!userId) return;
+
+    const channel = supabase
+      .channel(`pojax-reels-realtime-${userId}`)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "reels" },
+        async (payload) => {
+          const row = payload.new as {
+            id?: string;
+            user_id?: string;
+            caption?: string | null;
+            video_path?: string | null;
+            created_at?: string;
+          };
+          if (!row?.id || !row.user_id || !row.video_path) return;
+
+          const parsed = parseVideoMeta(row.caption ?? "");
+          if (parsed.visibility === "only_me" && row.user_id !== userId) {
+            return;
+          }
+
+          const resolvedUrl = await resolveMediaUrl("reels-media", row.video_path);
+          if (!resolvedUrl) return;
+
+          const creatorMap = await fetchCreatorProfilesMap([row.user_id]);
+          const creatorInfo = creatorMap.get(row.user_id);
+          const displayName = pickRealName({
+            uid: row.user_id,
+            candidates: [
+              creatorInfo?.name,
+              row.user_id === userId ? myName : undefined,
+            ],
+            username: creatorInfo?.username,
+          });
+
+          let isFollowing = false;
+          try {
+            const localFollows: string[] = JSON.parse(
+              localStorage.getItem(`pojax_following_${userId}`) || "[]"
+            );
+            isFollowing = localFollows.includes(row.user_id);
+          } catch {
+            isFollowing = false;
+          }
+
+          const incomingReel: Reel = {
+            id: row.id,
+            source: "reels",
+            user_id: row.user_id,
+            caption: parsed.cleanCaption,
+            video_path: row.video_path,
+            bucket: "reels-media",
+            visibility: parsed.visibility,
+            allow_fast_forward: parsed.allowFastForward,
+            created_at: row.created_at || new Date().toISOString(),
+            video_url: resolvedUrl,
+            display_name: displayName,
+            username: creatorInfo?.username || "",
+            avatar_url: creatorInfo?.avatar || null,
+            is_private_account: Boolean(creatorInfo?.isPrivate),
+            reaction_count: 0,
+            comment_count: 0,
+            my_reaction: null,
+            following: isFollowing,
+            saved: false,
+          };
+
+          setReels((prev) => {
+            if (prev.some((item) => item.id === incomingReel.id)) {
+              return prev;
+            }
+            return [incomingReel, ...prev];
+          });
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "reels" },
+        (payload) => {
+          const oldRow = payload.old as { id?: string };
+          if (!oldRow?.id) return;
+          setReels((prev) => prev.filter((item) => item.id !== oldRow.id));
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "reel_comments" },
+        async (payload) => {
+          const row = payload.new as {
+            id?: string;
+            reel_id?: string;
+            user_id?: string;
+            parent_id?: string | null;
+            content?: string;
+            created_at?: string;
+          };
+          if (!row?.id || !row.reel_id || !row.user_id) return;
+
+          setReels((prev) =>
+            prev.map((reel) =>
+              reel.id === row.reel_id
+                ? { ...reel, comment_count: reel.comment_count + 1 }
+                : reel
+            )
+          );
+
+          if (!commentsOpen || row.reel_id !== activeReel) return;
+
+          const creatorMap = await fetchCreatorProfilesMap([row.user_id]);
+          const info = creatorMap.get(row.user_id);
+          const resolvedName = pickRealName({
+            uid: row.user_id,
+            candidates: [
+              info?.name,
+              row.user_id === userId ? myName : undefined,
+            ],
+            username: info?.username,
+          });
+
+          const newComment: ReelComment = {
+            id: row.id,
+            reel_id: row.reel_id,
+            user_id: row.user_id,
+            parent_id: row.parent_id ?? null,
+            content: row.content ?? "",
+            created_at: row.created_at || new Date().toISOString(),
+            display_name: resolvedName,
+            username: info?.username,
+            is_private_account: Boolean(info?.isPrivate),
+            like_count: 0,
+            liked_by_me: false,
+          };
+
+          setComments((prev) => {
+            if (prev.some((c) => c.id === newComment.id)) return prev;
+            return [...prev, newComment];
+          });
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "reel_comments" },
+        (payload) => {
+          const oldRow = payload.old as { id?: string; reel_id?: string };
+          if (!oldRow?.id) return;
+
+          setComments((prev) => {
+            const target = prev.find((c) => c.id === oldRow.id);
+            const targetReelId = oldRow.reel_id || target?.reel_id;
+            if (targetReelId) {
+              setReels((reelsPrev) =>
+                reelsPrev.map((reel) =>
+                  reel.id === targetReelId
+                    ? {
+                        ...reel,
+                        comment_count: Math.max(0, reel.comment_count - 1),
+                      }
+                    : reel
+                )
+              );
+            }
+            return prev.filter((c) => c.id !== oldRow.id);
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [
+    supabase,
+    userId,
+    myName,
+    activeReel,
+    commentsOpen,
+    resolveMediaUrl,
+    fetchCreatorProfilesMap,
+  ]);
+
+  const scrollAndPlayReelAtIndex = useCallback(
+    (targetIndex: number) => {
+      if (targetIndex < 0 || targetIndex >= visibleReels.length) return;
+      const targetReel = visibleReels[targetIndex];
+      const targetEl = feedContainerRef.current?.querySelector(
+        `[data-reel-id="${targetReel.id}"]`
+      );
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      setActiveReel(targetReel.id);
       setPlaying(true);
-    }
-  }, [visibleReels, activeReel]);
+      setReactionPicker("");
+    },
+    [visibleReels]
+  );
+
+  const handleVideoEnded = useCallback(
+    (endedReelId: string) => {
+      if (isLeavingRef.current || !autoScroll) return;
+      const currentIdx = visibleReels.findIndex((r) => r.id === endedReelId);
+      if (currentIdx === -1) return;
+
+      if (currentIdx < visibleReels.length - 1) {
+        scrollAndPlayReelAtIndex(currentIdx + 1);
+      } else {
+        // Loop back to the first reel when auto scroll is on
+        scrollAndPlayReelAtIndex(0);
+      }
+    },
+    [autoScroll, visibleReels, scrollAndPlayReelAtIndex]
+  );
 
   useEffect(() => {
     let active = true;
     isLeavingRef.current = false;
+    setAutoScroll(false);
 
     async function initialize() {
       const { data, error: authErr } = await supabase.auth.getUser();
@@ -745,6 +1378,7 @@ export default function ReelsPage() {
 
     return () => {
       active = false;
+      setAutoScroll(false);
       subscription.unsubscribe();
     };
   }, [supabase, fetchCreatorProfilesMap, loadReels, stopAllVideosOnExit]);
@@ -754,6 +1388,7 @@ export default function ReelsPage() {
     if (!visibleReels.some((r) => r.id === activeReel)) {
       setActiveReel(visibleReels[0].id);
       setPlaying(true);
+      feedContainerRef.current?.scrollTo({ top: 0, behavior: "auto" });
     }
   }, [visibleReels, activeReel]);
 
@@ -767,6 +1402,7 @@ export default function ReelsPage() {
           if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
             setActiveReel(id);
             setPlaying(true);
+            setReactionPicker("");
           }
         });
       },
@@ -930,6 +1566,11 @@ export default function ReelsPage() {
   }
 
   function handleVideoTapOrDoubleTap(reel: Reel) {
+    if (reactionPicker) {
+      setReactionPicker("");
+      return;
+    }
+
     const now = Date.now();
     const isDoubleTap =
       lastTapRef.current.id === reel.id && now - lastTapRef.current.time < 320;
@@ -1130,6 +1771,8 @@ export default function ReelsPage() {
       setCommentsOpen(true);
       setCommentsLoading(true);
       setReplyTo(null);
+      setActiveMentionQuery(null);
+      setAutocompleteCandidates([]);
 
       const { data, error: cErr } = await supabase
         .from("reel_comments")
@@ -1173,6 +1816,7 @@ export default function ReelsPage() {
             ...comment,
             display_name: resolvedName,
             username: info?.username,
+            is_private_account: Boolean(info?.isPrivate),
             like_count: isLiked ? 1 : 0,
             liked_by_me: isLiked,
           };
@@ -1225,7 +1869,8 @@ export default function ReelsPage() {
       userId: comment.user_id,
       displayName: comment.display_name,
     });
-    const cleanHandle = `@${comment.display_name} `;
+    if (comment.is_private_account) return;
+    const cleanHandle = `@${comment.username || comment.display_name} `;
     if (!commentText.includes(cleanHandle)) {
       setCommentText((prev) => `${cleanHandle}${prev}`);
     }
@@ -1235,41 +1880,94 @@ export default function ReelsPage() {
     const content = commentText.trim();
     if (!content || !userId) return;
 
-    const { error: insErr } = await supabase.from("reel_comments").insert({
-      reel_id: reelId,
-      user_id: userId,
-      parent_id: replyTo?.id ?? null,
-      content,
-    });
+    const { data: insertedRow, error: insErr } = await supabase
+      .from("reel_comments")
+      .insert({
+        reel_id: reelId,
+        user_id: userId,
+        parent_id: replyTo?.id ?? null,
+        content,
+      })
+      .select("id,reel_id,user_id,parent_id,content,created_at")
+      .single();
 
     if (insErr) {
       setError(insErr.message);
       return;
     }
 
-    const targetMentionUserId = replyTo?.userId;
-    if (targetMentionUserId && targetMentionUserId !== userId) {
+    const allowedIds = await syncAllowedMentions(
+      userId,
+      [content],
+      knownProfiles
+    );
+
+    const notifiedUserIds = new Set<string>();
+    const mentionTokens = extractMentionTokens(content);
+
+    for (const profile of Object.values(knownProfiles)) {
+      if (profile.userId === userId || !allowedIds.has(profile.userId)) continue;
+      const cleanName = profile.displayName.toLowerCase().replace(/\s+/g, "");
+      const cleanUsername = profile.username.toLowerCase().replace(/^@+/, "");
+      const matchesToken = mentionTokens.some(
+        (token) =>
+          (cleanUsername &&
+            (cleanUsername === token || cleanUsername.startsWith(token))) ||
+          (cleanName &&
+            (cleanName === token ||
+              cleanName.startsWith(token) ||
+              profile.displayName.toLowerCase().includes(token)))
+      );
+      if (matchesToken) {
+        notifiedUserIds.add(profile.userId);
+      }
+    }
+
+    if (
+      replyTo?.userId &&
+      replyTo.userId !== userId &&
+      allowedIds.has(replyTo.userId)
+    ) {
+      notifiedUserIds.add(replyTo.userId);
+    }
+
+    for (const recipientId of notifiedUserIds) {
       await supabase.from("member_notifications").insert({
-        recipient_id: targetMentionUserId,
+        recipient_id: recipientId,
         actor_id: userId,
         notification_type: "mention",
-        message: `${myName || "Someone"} mentioned you in a reply on a Reel: "${content}"`,
+        message: `${myName || "Someone"} mentioned you on a Reel: "${content}"`,
         is_read: false,
       });
     }
 
     setCommentText("");
     setReplyTo(null);
+    setActiveMentionQuery(null);
+    setAutocompleteCandidates([]);
 
-    setReels((items) =>
-      items.map((reel) =>
-        reel.id === reelId
-          ? { ...reel, comment_count: reel.comment_count + 1 }
-          : reel
-      )
-    );
-
-    await openComments(reelId);
+    if (insertedRow) {
+      const selfProfile = knownProfiles[userId];
+      setComments((prev) => {
+        if (prev.some((c) => c.id === insertedRow.id)) return prev;
+        return [
+          ...prev,
+          {
+            id: insertedRow.id,
+            reel_id: insertedRow.reel_id,
+            user_id: insertedRow.user_id,
+            parent_id: insertedRow.parent_id ?? null,
+            content: insertedRow.content,
+            created_at: insertedRow.created_at,
+            display_name: myName || selfProfile?.displayName || "You",
+            username: selfProfile?.username,
+            is_private_account: Boolean(selfProfile?.isPrivate),
+            like_count: 0,
+            liked_by_me: false,
+          },
+        ];
+      });
+    }
   }
 
   async function shareReel(reelId: string) {
@@ -1361,6 +2059,14 @@ export default function ReelsPage() {
   }
 
   const mentionTargets = [
+    ...Object.values(knownProfiles).flatMap((p) =>
+      p.username
+        ? [
+            { label: p.displayName, userId: p.userId },
+            { label: p.username, userId: p.userId },
+          ]
+        : [{ label: p.displayName, userId: p.userId }]
+    ),
     ...reels.map((r) => ({ label: r.display_name, userId: r.user_id })),
     ...reels
       .filter((r) => r.username)
@@ -1375,7 +2081,7 @@ export default function ReelsPage() {
     return (
       <main className="fixed inset-0 flex items-center justify-center bg-black text-white">
         <div className="text-center">
-          <div className="text-xl font-bold tracking-widest">POJAX REELS</div>
+          <div className="text-xl font-bold tracking-widest">REELS</div>
           <p className="mt-3 text-sm text-gray-300">Loading videos...</p>
         </div>
       </main>
@@ -1385,20 +2091,18 @@ export default function ReelsPage() {
   return (
     <main className="fixed inset-0 z-40 bg-black text-white">
       <header className="absolute left-0 right-0 top-0 z-30 flex flex-col gap-2 px-4 py-4">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <Link
             href="/dashboard"
             onPointerDown={stopAllVideosOnExit}
             onClick={stopAllVideosOnExit}
-            className="flex items-center gap-2 rounded-full bg-black/50 px-3.5 py-1.5 text-sm font-bold backdrop-blur hover:bg-black/75"
+            className="flex shrink-0 items-center gap-2 rounded-full bg-black/50 px-3.5 py-1.5 text-sm font-bold backdrop-blur hover:bg-black/75"
           >
             <span>&lt;</span>
-            <span>
-              POJAX <span className="text-cyan-400">REELS</span>
-            </span>
+            <span>REELS</span>
           </Link>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setSearchOpen((s) => !s)}
@@ -1419,7 +2123,7 @@ export default function ReelsPage() {
             <button
               type="button"
               onClick={() => setUploadOpen(true)}
-              className="rounded-full bg-white/15 px-4 py-1.5 text-sm font-semibold backdrop-blur hover:bg-white/25"
+              className="rounded-full bg-white/15 px-3.5 py-1.5 text-xs font-semibold backdrop-blur hover:bg-white/25 sm:px-4 sm:text-sm"
             >
               ＋ Create
             </button>
@@ -1431,7 +2135,10 @@ export default function ReelsPage() {
             <button
               key={tab}
               type="button"
-              onClick={() => setFeedFilter(tab)}
+              onClick={() => {
+                setFeedFilter(tab);
+                feedContainerRef.current?.scrollTo({ top: 0, behavior: "auto" });
+              }}
               className={`rounded-full px-3 py-1 text-xs font-bold capitalize backdrop-blur transition ${
                 feedFilter === tab
                   ? "bg-cyan-400 text-black"
@@ -1529,7 +2236,7 @@ export default function ReelsPage() {
           ref={feedContainerRef}
           className="h-full snap-y snap-mandatory overflow-y-scroll overscroll-contain"
         >
-          {visibleReels.map((reel, idx) => {
+          {visibleReels.map((reel) => {
             const selectedReaction = REACTIONS.find(
               (item) => item.id === reel.my_reaction
             );
@@ -1537,7 +2244,7 @@ export default function ReelsPage() {
             const currentSpeed = reel.allow_fast_forward
               ? speedByReel[reel.id] ?? 1
               : 1;
-            const hasNext = idx < visibleReels.length - 1;
+            const compactAge = formatCompactAge(reel.created_at);
 
             return (
               <section
@@ -1551,12 +2258,13 @@ export default function ReelsPage() {
                   }}
                   src={reel.video_url}
                   className="absolute inset-0 z-0 block h-full w-full cursor-pointer bg-black object-contain"
-                  loop
+                  loop={!autoScroll}
                   playsInline
                   muted={muted}
                   preload="auto"
                   disablePictureInPicture
                   onClick={() => handleVideoTapOrDoubleTap(reel)}
+                  onEnded={() => handleVideoEnded(reel.id)}
                   onCanPlay={() => {
                     if (
                       !isLeavingRef.current &&
@@ -1597,7 +2305,7 @@ export default function ReelsPage() {
                 <div className="pointer-events-auto absolute bottom-8 left-4 right-20 z-30">
                   <div className="flex items-center gap-2.5">
                     <Link
-                      href={`/member/${reel.user_id}`}
+                      href={`/profile/${reel.user_id}`}
                       onPointerDown={stopAllVideosOnExit}
                       onClick={stopAllVideosOnExit}
                       aria-label={`Open ${reel.display_name}'s profile`}
@@ -1617,18 +2325,28 @@ export default function ReelsPage() {
                     </Link>
 
                     <div className="min-w-0">
-                      <Link
-                        href={`/member/${reel.user_id}`}
-                        onPointerDown={stopAllVideosOnExit}
-                        onClick={stopAllVideosOnExit}
-                        className="block truncate text-sm font-bold text-white transition hover:text-cyan-300 hover:underline"
-                      >
-                        {reel.display_name}
-                      </Link>
+                      <div className="flex items-center gap-1.5">
+                        <Link
+                          href={`/profile/${reel.user_id}`}
+                          onPointerDown={stopAllVideosOnExit}
+                          onClick={stopAllVideosOnExit}
+                          className="truncate text-sm font-bold text-white transition hover:text-cyan-300 hover:underline"
+                        >
+                          {reel.display_name}
+                        </Link>
+                        {reel.is_private_account && (
+                          <span
+                            title="Private account"
+                            className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px] font-semibold text-white/80"
+                          >
+                            🔒 Private
+                          </span>
+                        )}
+                      </div>
                       <div className="flex flex-wrap items-center gap-1.5 text-xs text-white/75">
                         {reel.username && (
                           <Link
-                            href={`/member/${reel.user_id}`}
+                            href={`/profile/${reel.user_id}`}
                             onPointerDown={stopAllVideosOnExit}
                             onClick={stopAllVideosOnExit}
                             className="truncate font-semibold text-sky-400 hover:underline"
@@ -1636,7 +2354,7 @@ export default function ReelsPage() {
                             @{reel.username}
                           </Link>
                         )}
-                        <span>· {formatPostAge(reel.created_at)}</span>
+                        {compactAge && <span>· {compactAge}</span>}
                         {reel.source === "posts" && <span>· Home Video</span>}
                       </div>
                     </div>
@@ -1661,6 +2379,7 @@ export default function ReelsPage() {
                       {renderTextWithMentions(
                         reel.caption,
                         mentionTargets,
+                        allowedMentionIds,
                         stopAllVideosOnExit
                       )}
                     </p>
@@ -1692,15 +2411,18 @@ export default function ReelsPage() {
                       </span>
                     )}
 
-                    {hasNext && (
-                      <button
-                        type="button"
-                        onClick={jumpToNextReel}
-                        className="rounded-full bg-cyan-400/20 px-2.5 py-0.5 text-[11px] font-bold text-cyan-200 backdrop-blur hover:bg-cyan-400/35"
-                      >
-                        Next Video ↓
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      aria-pressed={autoScroll}
+                      onClick={() => setAutoScroll((prev) => !prev)}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold backdrop-blur transition ${
+                        autoScroll
+                          ? "bg-cyan-400 text-black"
+                          : "bg-white/15 text-white hover:bg-white/25"
+                      }`}
+                    >
+                      Auto scroll: {autoScroll ? "On" : "Off"}
+                    </button>
                   </div>
                 </div>
 
@@ -1863,15 +2585,18 @@ export default function ReelsPage() {
               </button>
 
               <Link
-                href={`/member/${menuReel.user_id}`}
+                href={`/profile/${menuReel.user_id}`}
                 onPointerDown={stopAllVideosOnExit}
                 onClick={() => {
                   setMenuReel(null);
                   stopAllVideosOnExit();
                 }}
-                className="flex w-full items-center rounded-xl px-3 py-3 text-left font-semibold hover:bg-slate-800"
+                className="flex w-full items-center justify-between rounded-xl px-3 py-3 text-left font-semibold hover:bg-slate-800"
               >
-                View {menuReel.display_name}&apos;s profile
+                <span>View {menuReel.display_name}&apos;s profile</span>
+                {menuReel.is_private_account && (
+                  <span className="text-xs text-slate-400">🔒 Private</span>
+                )}
               </Link>
 
               <button
@@ -1949,85 +2674,131 @@ export default function ReelsPage() {
       )}
 
       {commentsOpen && (
-        <div className="absolute inset-0 z-50 flex items-end bg-black/60">
-          <div className="flex max-h-[75%] w-full flex-col rounded-t-3xl bg-white text-black">
+        <div
+          className="absolute inset-0 z-50 flex items-end bg-black/60"
+          onClick={() => {
+            setActiveMentionQuery(null);
+            setAutocompleteCandidates([]);
+          }}
+        >
+          <div
+            className="flex max-h-[75%] w-full flex-col rounded-t-3xl bg-white text-black"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b p-4">
               <h2 className="font-bold">Comments</h2>
               <button
                 type="button"
-                onClick={() => setCommentsOpen(false)}
+                onClick={() => {
+                  setCommentsOpen(false);
+                  setActiveMentionQuery(null);
+                  setAutocompleteCandidates([]);
+                }}
                 className="text-xl"
               >
                 ✕
               </button>
             </div>
 
-            <div className="flex-1 space-y-4 overflow-y-auto p-4">
+            <div
+              className="flex-1 space-y-4 overflow-y-auto p-4"
+              onScroll={() => {
+                if (activeMentionQuery) {
+                  setActiveMentionQuery(null);
+                  setAutocompleteCandidates([]);
+                }
+              }}
+            >
               {commentsLoading ? (
                 <p className="text-sm text-gray-500">Loading comments...</p>
               ) : comments.length === 0 ? (
                 <p className="text-sm text-gray-500">Be the first to comment.</p>
               ) : (
-                comments.map((comment) => (
-                  <div
-                    key={comment.id}
-                    className={`rounded-xl bg-gray-100 p-3 ${
-                      comment.parent_id ? "ml-7" : ""
-                    }`}
-                  >
-                    <Link
-                      href={`/member/${comment.user_id}`}
-                      onPointerDown={stopAllVideosOnExit}
-                      onClick={stopAllVideosOnExit}
-                      className="text-sm font-bold text-gray-900 hover:underline"
+                comments.map((comment) => {
+                  const commentAge = formatCompactAge(comment.created_at);
+                  return (
+                    <div
+                      key={comment.id}
+                      className={`rounded-xl bg-gray-100 p-3 ${
+                        comment.parent_id ? "ml-7" : ""
+                      }`}
                     >
-                      {comment.display_name}
-                    </Link>
-                    <p className="mt-1 whitespace-pre-wrap text-sm text-gray-800">
-                      {renderTextWithMentions(
-                        comment.content,
-                        mentionTargets,
-                        stopAllVideosOnExit
-                      )}
-                    </p>
-                    <div className="mt-2 flex items-center gap-4 text-xs font-semibold">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleCommentReaction(comment.id)}
-                        className={`flex items-center gap-1 transition ${
-                          comment.liked_by_me
-                            ? "font-black text-blue-600"
-                            : "text-gray-700 hover:text-blue-600"
-                        }`}
-                      >
-                        <span
-                          className={
-                            comment.liked_by_me ? "" : "grayscale contrast-200"
-                          }
+                      <div className="flex items-center gap-1.5">
+                        <Link
+                          href={`/profile/${comment.user_id}`}
+                          onPointerDown={stopAllVideosOnExit}
+                          onClick={stopAllVideosOnExit}
+                          className="text-sm font-bold text-gray-900 hover:underline"
                         >
-                          👍
-                        </span>
-                        <span>
-                          {comment.liked_by_me ? "Reacted" : "React"}
-                          {comment.like_count > 0 ? ` (${comment.like_count})` : ""}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleStartReply(comment)}
-                        className="text-blue-700 hover:underline"
-                      >
-                        Reply (@mention)
-                      </button>
+                          {comment.display_name}
+                        </Link>
+                        {comment.is_private_account && (
+                          <span className="rounded-full bg-gray-200 px-1.5 py-0.5 text-[10px] font-semibold text-gray-600">
+                            🔒 Private
+                          </span>
+                        )}
+                        {commentAge && (
+                          <span className="text-[11px] font-medium text-gray-500">
+                            · {commentAge}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 whitespace-pre-wrap text-sm text-gray-800">
+                        {renderTextWithMentions(
+                          comment.content,
+                          mentionTargets,
+                          allowedMentionIds,
+                          stopAllVideosOnExit
+                        )}
+                      </p>
+                      <div className="mt-2 flex items-center gap-4 text-xs font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleCommentReaction(comment.id)}
+                          className={`flex items-center gap-1 transition ${
+                            comment.liked_by_me
+                              ? "font-black text-blue-600"
+                              : "text-gray-700 hover:text-blue-600"
+                          }`}
+                        >
+                          <span
+                            className={
+                              comment.liked_by_me ? "" : "grayscale contrast-200"
+                            }
+                          >
+                            👍
+                          </span>
+                          <span>
+                            {comment.liked_by_me ? "Reacted" : "React"}
+                            {comment.like_count > 0
+                              ? ` (${comment.like_count})`
+                              : ""}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStartReply(comment)}
+                          className="text-blue-700 hover:underline"
+                        >
+                          {comment.is_private_account
+                            ? "Reply"
+                            : "Reply (@mention)"}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
             {replyTo && (
               <div className="flex items-center justify-between bg-blue-50 px-4 py-1.5 text-xs text-blue-700">
-                <span>Replying &amp; mentioning @{replyTo.displayName}</span>
+                <span>
+                  Replying to {replyTo.displayName}
+                  {allowedMentionIds.has(replyTo.userId)
+                    ? ` (@${replyTo.displayName})`
+                    : ""}
+                </span>
                 <button
                   type="button"
                   onClick={() => setReplyTo(null)}
@@ -2038,10 +2809,79 @@ export default function ReelsPage() {
               </div>
             )}
 
-            <div className="flex gap-2 border-t p-3">
+            <div className="relative flex gap-2 border-t p-3">
+              {activeMentionQuery && (
+                <div
+                  role="listbox"
+                  aria-label="Mention suggestions"
+                  className="absolute bottom-full left-3 right-3 z-20 mb-1.5 max-h-48 overflow-y-auto rounded-2xl border border-gray-200 bg-white py-1.5 shadow-2xl"
+                >
+                  {autocompleteLoading ? (
+                    <div className="px-3.5 py-2 text-xs text-gray-500">
+                      Checking allowed mentions...
+                    </div>
+                  ) : autocompleteCandidates.length === 0 ? (
+                    <div className="px-3.5 py-2 text-xs text-gray-500">
+                      No allowed profiles match @{activeMentionQuery.query}
+                    </div>
+                  ) : (
+                    autocompleteCandidates.map((candidate, index) => {
+                      const handle = getMentionHandle(candidate);
+                      return (
+                        <button
+                          key={candidate.userId}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            handleSelectMentionCandidate(candidate);
+                          }}
+                          className={`flex w-full items-center justify-between px-3.5 py-2 text-left text-xs transition hover:bg-blue-50 ${
+                            index === 0 ? "bg-blue-50/50" : ""
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-bold text-gray-900">
+                              {candidate.displayName}
+                            </p>
+                            <p className="truncate font-semibold text-blue-600">
+                              @{handle}
+                            </p>
+                          </div>
+                          <span className="ml-2 shrink-0 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-700">
+                            Mention
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
               <input
+                ref={commentInputRef}
                 value={commentText}
-                onChange={(event) => setCommentText(event.target.value)}
+                onChange={handleCommentInputChange}
+                onKeyDown={(e) => {
+                  if (
+                    activeMentionQuery &&
+                    autocompleteCandidates.length > 0 &&
+                    (e.key === "Tab" || e.key === "Enter")
+                  ) {
+                    e.preventDefault();
+                    handleSelectMentionCandidate(autocompleteCandidates[0]);
+                    return;
+                  }
+                  if (e.key === "Escape" && activeMentionQuery) {
+                    setActiveMentionQuery(null);
+                    setAutocompleteCandidates([]);
+                    return;
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    const reel = reels.find((item) => item.id === activeReel);
+                    if (reel) submitComment(reel.id);
+                  }
+                }}
                 placeholder="Write a comment or @mention..."
                 maxLength={2000}
                 className="min-w-0 flex-1 rounded-full bg-gray-100 px-4 py-3 text-sm outline-none"

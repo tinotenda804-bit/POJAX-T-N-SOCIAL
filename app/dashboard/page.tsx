@@ -96,6 +96,19 @@ export default function DashboardPage() {
     const supabase = createClient();
     let active = true;
 
+    async function refreshUnreadNotifications(authedId: string) {
+      const baseCount = await fetchUnreadNotificationCount(authedId);
+      const { count: extraCount } = await supabase
+        .from("notifications")
+        .select("id", { count: "exact", head: true })
+        .eq("recipient_id", authedId)
+        .eq("is_read", false);
+
+      if (active) {
+        setUnreadNotifications(Math.max(baseCount, extraCount ?? 0));
+      }
+    }
+
     async function computeUnreadMessages(authedId: string) {
       const readMap = loadReadMap(authedId);
       const lastOpenedMs = loadLastOpenedMessagesMs(authedId);
@@ -143,18 +156,19 @@ export default function DashboardPage() {
 
       setUser(currentUser);
 
-      const [unreadCount, members, groups] = await Promise.all([
-        fetchUnreadNotificationCount(currentUser.id),
+      const [members, groups] = await Promise.all([
         fetchSuggestedMembers(currentUser.id),
         fetchSuggestedGroups(),
       ]);
 
       if (!active) return;
 
-      setUnreadNotifications(unreadCount);
       setSuggestedMembers(members);
       setSuggestedGroups(groups);
-      await computeUnreadMessages(currentUser.id);
+      await Promise.all([
+        refreshUnreadNotifications(currentUser.id),
+        computeUnreadMessages(currentUser.id),
+      ]);
       if (!active) return;
       setLoading(false);
     }
@@ -164,6 +178,7 @@ export default function DashboardPage() {
     const handleStorageOrFocus = () => {
       if (active && user?.id) {
         void computeUnreadMessages(user.id);
+        void refreshUnreadNotifications(user.id);
       }
     };
     window.addEventListener("storage", handleStorageOrFocus);
@@ -190,7 +205,53 @@ export default function DashboardPage() {
     const supabase = createClient();
 
     const channel = supabase
-      .channel(`pojax-dashboard-msg-badge-${user.id}`)
+      .channel(`pojax-dashboard-badges-${user.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "notifications",
+          filter: `recipient_id=eq.${user.id}`,
+        },
+        (payload) => {
+          const row = payload.new as Record<string, unknown>;
+          if (!Boolean(row.is_read ?? false)) {
+            setUnreadNotifications((prev) => prev + 1);
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "notifications",
+          filter: `recipient_id=eq.${user.id}`,
+        },
+        (payload) => {
+          const nextRow = payload.new as Record<string, unknown>;
+          const oldRow = payload.old as Record<string, unknown>;
+          if (!Boolean(oldRow.is_read ?? false) && Boolean(nextRow.is_read ?? false)) {
+            setUnreadNotifications((prev) => Math.max(0, prev - 1));
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "member_notifications",
+          filter: `recipient_id=eq.${user.id}`,
+        },
+        (payload) => {
+          const row = payload.new as Record<string, unknown>;
+          if (!Boolean(row.is_read ?? false)) {
+            setUnreadNotifications((prev) => prev + 1);
+          }
+        }
+      )
       .on(
         "postgres_changes",
         {

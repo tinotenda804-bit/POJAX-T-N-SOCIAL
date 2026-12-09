@@ -1,811 +1,886 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
-
-type ReactionKind = "like" | "love" | "laugh" | "care" | "sad" | "angry";
-
-const REACTION_OPTIONS: {
-  type: ReactionKind;
-  emoji: string;
-  label: string;
-  activeColor: string;
-}[] = [
-  { type: "like", emoji: "👍", label: "Like", activeColor: "text-cyan-400" },
-  { type: "love", emoji: "❤️", label: "Love", activeColor: "text-rose-400" },
-  { type: "laugh", emoji: "😂", label: "Laugh", activeColor: "text-amber-300" },
-  { type: "care", emoji: "🤗", label: "Care", activeColor: "text-amber-400" },
-  { type: "sad", emoji: "😢", label: "Sad", activeColor: "text-sky-300" },
-  { type: "angry", emoji: "😡", label: "Angry", activeColor: "text-orange-500" },
-];
-
-function normalizeReaction(raw: unknown): ReactionKind | null {
-  if (typeof raw !== "string") return null;
-  const lower = raw.trim().toLowerCase();
-  const match = REACTION_OPTIONS.find((r) => r.type === lower);
-  return match ? match.type : null;
-}
-
-type RawPostRow = {
-  id: string;
-  user_id: string;
-  content: string | null;
-  created_at: string;
-  media_path: string | null;
-  media_type: string | null;
-  media_bucket: "post-media" | "private-post-media" | null;
-  visibility: string | null;
-};
-
-type PostCommentItem = {
-  id: string;
-  user_id: string;
-  authorName: string;
-  content: string;
-  created_at: string;
-};
-
-type EnrichedPost = RawPostRow & {
-  authorName: string;
-  cleanText: string;
-  bgClass: string | null;
-  fontClass: string;
-  videoCategory: string | null;
-  isReel: boolean;
-  resolvedMediaUrl: string | null;
-  reactionCount: number;
-  myReaction: ReactionKind | null;
-  savedByMe: boolean;
-  viewCount: number;
-  comments: PostCommentItem[];
-};
+import {
+  notifyCommentReplyAndMention,
+  notifyPostOrReelLike,
+} from "@/components/notifications/NotificationsCenter";
 
 type FeedTimelineProps = {
   currentUserId: string;
   currentUserName: string;
-  refreshTrigger: number;
+  refreshTrigger?: number;
   mixOrder?: boolean;
+  searchQuery?: string;
+  mediaFilter?: "all" | "posts" | "reels";
 };
 
-const BG_MAP: Record<string, string> = {
-  "royal-blue": "bg-gradient-to-br from-blue-600 to-indigo-800 text-white",
-  "crimson-red": "bg-gradient-to-br from-rose-600 to-red-800 text-white",
-  "pojax-cyan": "bg-gradient-to-br from-cyan-500 to-teal-700 text-[#050914]",
-  "emerald-green": "bg-gradient-to-br from-emerald-600 to-green-800 text-white",
-  "sunset-gold": "bg-gradient-to-br from-amber-500 to-orange-700 text-white",
-  "midnight-purple":
-    "bg-gradient-to-br from-purple-600 to-fuchsia-800 text-white",
+type RawPostRow = Record<string, unknown>;
+
+type NormalizedPost = {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorIsPrivate: boolean;
+  hasPojaRedBadge: boolean;
+  content: string;
+  mediaUrl: string | null;
+  mediaType: "text" | "image" | "video" | "reel";
+  createdAtMs: number;
+  createdAtLabel: string;
+  likeCount: number;
+  commentCount: number;
+  shareCount: number;
+  isBoosted: boolean;
+  likedByMe: boolean;
 };
 
-function parsePostMetadata(rawContent: string | null) {
-  const safe = rawContent ?? "";
-  const match = safe.match(/^\[\[([^\]]*)\]\]\s*([\s\S]*)$/);
-  if (!match) {
-    return {
-      cleanText: safe.replace(/\[\[[^\]]*\]\]/g, "").trim(),
-      bgClass: null,
-      fontClass: "font-sans",
-      videoCategory: null,
-      isReel: false,
-    };
+type CommentItem = {
+  id: string;
+  postId: string;
+  authorId: string;
+  authorName: string;
+  body: string;
+  parentCommentId: string | null;
+  createdAt: string;
+};
+
+const LOW_INVENTORY_THRESHOLD = 6;
+
+function parseMs(val: unknown): number {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
+  if (typeof val === "string" && val.trim()) {
+    const t = new Date(val).getTime();
+    if (Number.isFinite(t) && t > 0) return t;
   }
+  return Date.now();
+}
 
-  const tags = match[1].split("|");
-  let bgClass: string | null = null;
-  let fontClass = "font-sans";
-  let videoCategory: string | null = null;
-  let isReel = false;
+function formatAgeLabel(ms: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "Just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return `${days}d`;
+  return new Date(ms).toLocaleDateString();
+}
 
-  for (const tag of tags) {
-    if (tag.startsWith("bg:")) {
-      const key = tag.slice(3).trim();
-      bgClass = BG_MAP[key] ?? null;
-    } else if (tag.startsWith("font:")) {
-      fontClass = tag.slice(5).trim() || "font-sans";
-    } else if (tag.startsWith("cat:")) {
-      videoCategory = tag.slice(4).trim();
-    } else if (tag === "type:reel") {
-      isReel = true;
+function getUserRotationSeed(userId: string, refreshTrigger = 0): number {
+  let sessionSalt = 1;
+  if (typeof window !== "undefined") {
+    try {
+      const storageKey = `pojax-feed-session-seed-${userId}`;
+      const existing = window.sessionStorage.getItem(storageKey);
+      if (existing) {
+        sessionSalt = Number(existing) || 1;
+      } else {
+        sessionSalt = Math.floor(Math.random() * 900_000) + 100_000;
+        window.sessionStorage.setItem(storageKey, String(sessionSalt));
+      }
+    } catch {
+      sessionSalt = (Date.now() % 899_999) + 100_000;
     }
   }
 
-  return {
-    cleanText: match[2].trim(),
-    bgClass,
-    fontClass,
-    videoCategory,
-    isReel,
-  };
+  let hash = 2166136261 ^ sessionSalt ^ (refreshTrigger * 2654435761);
+  const composite = `${userId}:${sessionSalt}:${refreshTrigger}`;
+  for (let i = 0; i < composite.length; i += 1) {
+    hash ^= composite.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) || 1;
 }
 
-function formatRelativeTime(iso: string) {
-  const diffSeconds = Math.max(
-    1,
-    Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
+function seededUnitRandom(seed: number, key: string): number {
+  let h = seed;
+  for (let i = 0; i < key.length; i += 1) {
+    h ^= key.charCodeAt(i) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h = Math.imul(h, 2246822519);
+  }
+  return ((h >>> 0) % 1_000_000) / 1_000_000;
+}
+
+function extractMentionHandles(text: string): string[] {
+  const matches = text.match(/@([a-zA-Z0-9_.-]{2,30})/g);
+  if (!matches) return [];
+  return Array.from(
+    new Set(matches.map((m) => m.slice(1).toLowerCase()))
   );
-  if (diffSeconds < 60) return "Just now";
-  const mins = Math.floor(diffSeconds / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
-
-function interleaveMixedFeed(items: EnrichedPost[]): EnrichedPost[] {
-  if (items.length <= 2) return items;
-  const recentHalf = items.slice(0, Math.ceil(items.length / 2));
-  const olderHalf = items.slice(Math.ceil(items.length / 2)).reverse();
-  const mixed: EnrichedPost[] = [];
-  const maxLen = Math.max(recentHalf.length, olderHalf.length);
-
-  for (let i = 0; i < maxLen; i++) {
-    if (recentHalf[i]) mixed.push(recentHalf[i]);
-    if (olderHalf[i]) mixed.push(olderHalf[i]);
-  }
-  return mixed;
-}
-
-function readLocalReactionMap(userId: string): Record<string, ReactionKind> {
-  if (!userId) return {};
-  try {
-    const parsed = JSON.parse(
-      localStorage.getItem(`pojax_my_reactions_${userId}`) || "{}"
-    );
-    const cleaned: Record<string, ReactionKind> = {};
-    for (const [postId, val] of Object.entries(parsed)) {
-      const norm = normalizeReaction(val);
-      if (norm) cleaned[postId] = norm;
-    }
-    return cleaned;
-  } catch {
-    return {};
-  }
-}
-
-function writeLocalReaction(
-  userId: string,
-  postId: string,
-  reaction: ReactionKind | null
-) {
-  if (!userId) return;
-  try {
-    const current = readLocalReactionMap(userId);
-    if (reaction) {
-      current[postId] = reaction;
-    } else {
-      delete current[postId];
-    }
-    localStorage.setItem(
-      `pojax_my_reactions_${userId}`,
-      JSON.stringify(current)
-    );
-  } catch {
-    // Ignore storage errors
-  }
 }
 
 export default function FeedTimeline({
   currentUserId,
   currentUserName,
-  refreshTrigger,
+  refreshTrigger = 0,
   mixOrder = true,
+  searchQuery = "",
+  mediaFilter = "all",
 }: FeedTimelineProps) {
-  const [posts, setPosts] = useState<EnrichedPost[]>([]);
+  const supabase = useMemo(() => createClient(), []);
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const seenLoggedRef = useRef<Set<string>>(new Set());
+
+  const [posts, setPosts] = useState<NormalizedPost[]>([]);
+  const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
+  const [friendIds, setFriendIds] = useState<Set<string>>(new Set());
+  const [engagedAuthorCounts, setEngagedAuthorCounts] = useState<
+    Record<string, number>
+  >({});
+  const [seenPostIds, setSeenPostIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [pickerPostId, setPickerPostId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Comments drawer / inline state
   const [openCommentsPostId, setOpenCommentsPostId] = useState<string | null>(
     null
   );
-  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
-  const [expandedPostIds, setExpandedPostIds] = useState<Record<string, boolean>>(
+  const [commentsByPost, setCommentsByPost] = useState<
+    Record<string, CommentItem[]>
+  >({});
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
     {}
   );
-  const [syncTick, setSyncTick] = useState(0);
+  const [replyTarget, setReplyTarget] = useState<
+    Record<string, { id: string; authorId: string; authorName: string } | null>
+  >({});
+  const [submittingCommentId, setSubmittingCommentId] = useState<string | null>(
+    null
+  );
 
-  // Sync reactions across tabs/pages via real-time DB subscription & window focus
-  useEffect(() => {
-    const supabase = createClient();
-
-    const channel = supabase
-      .channel("pojax-reactions-sync")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "post_reactions" },
-        () => {
-          setSyncTick((t) => t + 1);
-        }
-      )
-      .subscribe();
-
-    function onFocus() {
-      setSyncTick((t) => t + 1);
-    }
-    window.addEventListener("focus", onFocus);
-
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      supabase.removeChannel(channel);
-    };
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3500);
   }, []);
 
-  useEffect(() => {
-    const supabase = createClient();
-    let cancelled = false;
-
-    async function loadFeed() {
-      setLoading(true);
-      setError(null);
-
-      const { data: rawPosts, error: postsError } = await supabase
-        .from("posts")
-        .select(
-          "id, user_id, content, created_at, media_path, media_type, media_bucket, visibility"
-        )
-        .order("created_at", { ascending: false })
-        .limit(30);
-
-      if (cancelled) return;
-
-      if (postsError) {
-        setError("Could not load your feed right now.");
-        setLoading(false);
+  const recordSeenPost = useCallback(
+    async (postId: string) => {
+      if (!postId || !currentUserId || seenLoggedRef.current.has(postId)) {
         return;
       }
-
-      const rows = (rawPosts ?? []) as RawPostRow[];
-      if (rows.length === 0) {
-        setPosts([]);
-        setLoading(false);
-        return;
-      }
-
-      const postIds = rows.map((p) => p.id);
-      const userIds = Array.from(new Set(rows.map((p) => p.user_id)));
-
-      const [
-        { data: members },
-        { data: reactions },
-        { data: comments },
-        { data: saved },
-      ] = await Promise.all([
-        supabase
-          .from("member_public_profiles")
-          .select("user_id, display_name")
-          .in("user_id", userIds),
-        supabase
-          .from("post_reactions")
-          .select("post_id, user_id, reaction_type")
-          .in("post_id", postIds),
-        supabase
-          .from("post_comments")
-          .select("id, post_id, user_id, content, created_at")
-          .in("post_id", postIds)
-          .order("created_at", { ascending: true }),
-        supabase
-          .from("saved_posts")
-          .select("post_id")
-          .eq("user_id", currentUserId)
-          .in("post_id", postIds),
-      ]);
-
-      if (cancelled) return;
-
-      const nameMap = new Map<string, string>();
-      (members ?? []).forEach((m) => {
-        if (m.display_name) nameMap.set(m.user_id, m.display_name);
+      seenLoggedRef.current.add(postId);
+      setSeenPostIds((prev) => {
+        if (prev.has(postId)) return prev;
+        const next = new Set(prev);
+        next.add(postId);
+        return next;
       });
-      nameMap.set(currentUserId, currentUserName);
 
-      const savedSet = new Set((saved ?? []).map((s) => s.post_id));
-      const localReactions = readLocalReactionMap(currentUserId);
-
-      const enriched: EnrichedPost[] = await Promise.all(
-        rows.map(async (row) => {
-          const parsed = parsePostMetadata(row.content);
-          let resolvedMediaUrl: string | null = null;
-
-          if (row.media_path) {
-            const bucket = parsed.isReel
-              ? "reels-media"
-              : row.media_bucket || "post-media";
-            const { data: pub } = supabase.storage
-              .from(bucket)
-              .getPublicUrl(row.media_path);
-            resolvedMediaUrl = pub?.publicUrl ?? null;
-          }
-
-          const postReactions = (reactions ?? []).filter(
-            (r) => r.post_id === row.id
-          );
-          const myReactionRow = postReactions.find(
-            (r) => r.user_id === currentUserId
-          );
-          const dbReaction = normalizeReaction(myReactionRow?.reaction_type);
-          const resolvedMyReaction =
-            dbReaction ?? localReactions[row.id] ?? null;
-
-          const baseCount = postReactions.length;
-          const adjustedCount =
-            !dbReaction && localReactions[row.id]
-              ? Math.max(1, baseCount + 1)
-              : baseCount;
-
-          const postComments = (comments ?? [])
-            .filter((c) => c.post_id === row.id)
-            .map((c) => ({
-              id: c.id,
-              user_id: c.user_id,
-              authorName: nameMap.get(c.user_id) || "POJAX Member",
-              content: c.content,
-              created_at: c.created_at,
-            }));
-
-          return {
-            ...row,
-            authorName: nameMap.get(row.user_id) || "POJAX Member",
-            cleanText: parsed.cleanText,
-            bgClass: parsed.bgClass,
-            fontClass: parsed.fontClass,
-            videoCategory: parsed.videoCategory,
-            isReel: parsed.isReel,
-            resolvedMediaUrl,
-            reactionCount: adjustedCount,
-            myReaction: resolvedMyReaction,
-            savedByMe: savedSet.has(row.id),
-            viewCount: Math.max(1, adjustedCount + postComments.length + 1),
-            comments: postComments,
-          };
-        })
-      );
-
-      if (!cancelled) {
-        setPosts(mixOrder ? interleaveMixedFeed(enriched) : enriched);
-        setLoading(false);
+      try {
+        await supabase.from("post_views").upsert(
+          {
+            user_id: currentUserId,
+            post_id: postId,
+            seen_at: new Date().toISOString(),
+          },
+          { onConflict: "user_id,post_id" }
+        );
+      } catch {
+        // Ignore if post_views table is not created yet
       }
-    }
+    },
+    [currentUserId, supabase]
+  );
 
-    loadFeed();
+  const attachPostElement = useCallback(
+    (node: HTMLElement | null) => {
+      if (!node || !observerRef.current) return;
+      observerRef.current.observe(node);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") return;
+    observerRef.current = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const pid = entry.target.getAttribute("data-post-id");
+            if (pid) {
+              void recordSeenPost(pid);
+            }
+          }
+        }
+      },
+      { threshold: 0.45 }
+    );
 
     return () => {
-      cancelled = true;
+      observerRef.current?.disconnect();
+      observerRef.current = null;
     };
-  }, [currentUserId, currentUserName, refreshTrigger, mixOrder, syncTick]);
+  }, [recordSeenPost]);
 
-  async function handleSelectReaction(post: EnrichedPost, chosen: ReactionKind) {
-    const supabase = createClient();
-    setPickerPostId(null);
+  const loadFeed = useCallback(async () => {
+    if (!currentUserId) return;
+    setLoading(true);
 
-    // Clicking the same active reaction removes it (returns to black & white)
-    if (post.myReaction === chosen) {
-      writeLocalReaction(currentUserId, post.id, null);
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === post.id
-            ? {
-                ...p,
-                myReaction: null,
-                reactionCount: Math.max(0, p.reactionCount - 1),
-              }
-            : p
-        )
+    try {
+      const [
+        postsRes,
+        followsRes,
+        likesRes,
+        viewsRes,
+        profilesRes,
+      ] = await Promise.all([
+        supabase
+          .from("posts")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(120),
+        supabase
+          .from("follows")
+          .select("follower_id, following_id")
+          .or(`follower_id.eq.${currentUserId},following_id.eq.${currentUserId}`),
+        supabase
+          .from("post_likes")
+          .select("post_id, user_id")
+          .limit(500),
+        supabase
+          .from("post_views")
+          .select("post_id")
+          .eq("user_id", currentUserId)
+          .limit(300),
+        supabase
+          .from("member_public_profiles")
+          .select("user_id, full_name, display_name, is_private, pojared_active, pojared_badge")
+          .limit(200),
+      ]);
+
+      const outboundFollowing = new Set<string>();
+      const inboundFollowers = new Set<string>();
+
+      if (Array.isArray(followsRes.data)) {
+        for (const row of followsRes.data as Record<string, unknown>[]) {
+          const followerId = String(row.follower_id || "");
+          const followingId = String(row.following_id || "");
+          if (followerId === currentUserId && followingId) {
+            outboundFollowing.add(followingId);
+          }
+          if (followingId === currentUserId && followerId) {
+            inboundFollowers.add(followerId);
+          }
+        }
+      }
+
+      const mutualFriends = new Set<string>();
+      for (const uid of outboundFollowing) {
+        if (inboundFollowers.has(uid)) {
+          mutualFriends.add(uid);
+        }
+      }
+
+      const myLikedPostIds = new Set<string>();
+      const postLikeTotals: Record<string, number> = {};
+
+      if (Array.isArray(likesRes.data)) {
+        for (const row of likesRes.data as Record<string, unknown>[]) {
+          const pid = String(row.post_id || "");
+          const uid = String(row.user_id || "");
+          if (!pid) continue;
+          postLikeTotals[pid] = (postLikeTotals[pid] || 0) + 1;
+          if (uid === currentUserId) {
+            myLikedPostIds.add(pid);
+          }
+        }
+      }
+
+      const initialSeen = new Set<string>();
+      if (Array.isArray(viewsRes.data)) {
+        for (const row of viewsRes.data as Record<string, unknown>[]) {
+          const pid = String(row.post_id || "");
+          if (pid) initialSeen.add(pid);
+        }
+      }
+
+      const profileMap: Record<
+        string,
+        {
+          name: string;
+          isPrivate: boolean;
+          hasRedBadge: boolean;
+        }
+      > = {};
+
+      if (Array.isArray(profilesRes.data)) {
+        for (const row of profilesRes.data as Record<string, unknown>[]) {
+          const uid = String(row.user_id || "");
+          if (!uid) continue;
+          const resolvedName =
+            String(row.full_name || row.display_name || "").trim() ||
+            "POJAX User";
+          profileMap[uid] = {
+            name: resolvedName,
+            isPrivate: Boolean(row.is_private ?? false),
+            hasRedBadge: Boolean(
+              row.pojared_active ?? row.pojared_badge ?? false
+            ),
+          };
+        }
+      }
+
+      const authorEngagement: Record<string, number> = {};
+      const normalized: NormalizedPost[] = [];
+
+      if (Array.isArray(postsRes.data)) {
+        for (const raw of postsRes.data as RawPostRow[]) {
+          const id = String(raw.id || "");
+          if (!id) continue;
+          const authorId = String(raw.user_id || raw.author_id || "");
+          const profile = profileMap[authorId];
+          const authorName =
+            profile?.name ||
+            String(raw.author_name || raw.user_name || "").trim() ||
+            "POJAX User";
+          const createdAtMs = parseMs(raw.created_at);
+          const rawMediaType = String(raw.media_type || raw.type || "text");
+          const mediaUrl =
+            typeof raw.media_url === "string" && raw.media_url.trim()
+              ? raw.media_url.trim()
+              : typeof raw.video_url === "string" && raw.video_url.trim()
+              ? raw.video_url.trim()
+              : typeof raw.image_url === "string" && raw.image_url.trim()
+              ? raw.image_url.trim()
+              : null;
+
+          let mediaType: NormalizedPost["mediaType"] = "text";
+          if (rawMediaType === "reel" || raw.is_reel === true) {
+            mediaType = "reel";
+          } else if (rawMediaType === "video") {
+            mediaType = "video";
+          } else if (rawMediaType === "image") {
+            mediaType = "image";
+          }
+
+          const likedByMe =
+            myLikedPostIds.has(id) || Boolean(raw.liked_by_me ?? false);
+          if (likedByMe && authorId) {
+            authorEngagement[authorId] = (authorEngagement[authorId] || 0) + 2;
+          }
+          if (outboundFollowing.has(authorId)) {
+            authorEngagement[authorId] = (authorEngagement[authorId] || 0) + 1;
+          }
+
+          const isBoosted = Boolean(
+            raw.is_boosted ?? raw.boosted ?? raw.is_sponsored ?? false
+          );
+
+          normalized.push({
+            id,
+            authorId,
+            authorName,
+            authorIsPrivate: profile?.isPrivate ?? false,
+            hasPojaRedBadge: profile?.hasRedBadge ?? false,
+            content: String(raw.content || raw.caption || raw.body || ""),
+            mediaUrl,
+            mediaType,
+            createdAtMs,
+            createdAtLabel: formatAgeLabel(createdAtMs),
+            likeCount: Math.max(
+              postLikeTotals[id] || 0,
+              Number(raw.likes_count || raw.like_count || 0)
+            ),
+            commentCount: Number(raw.comments_count || raw.comment_count || 0),
+            shareCount: Number(raw.shares_count || raw.share_count || 0),
+            isBoosted,
+            likedByMe,
+          });
+        }
+      }
+
+      setFollowingIds(outboundFollowing);
+      setFriendIds(mutualFriends);
+      setEngagedAuthorCounts(authorEngagement);
+      setSeenPostIds(initialSeen);
+      setPosts(normalized);
+    } finally {
+      setLoading(false);
+    }
+  }, [currentUserId, supabase]);
+
+  useEffect(() => {
+    void loadFeed();
+  }, [loadFeed, refreshTrigger]);
+
+  const rankedPosts = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    const isSearching = query.length > 0;
+
+    let pool = posts.filter((p) => {
+      if (mediaFilter === "reels") return p.mediaType === "reel";
+      if (mediaFilter === "posts") return p.mediaType !== "reel";
+      return true;
+    });
+
+    if (isSearching) {
+      return pool.filter(
+        (p) =>
+          p.content.toLowerCase().includes(query) ||
+          p.authorName.toLowerCase().includes(query)
       );
-      await supabase
-        .from("post_reactions")
-        .delete()
-        .eq("post_id", post.id)
-        .eq("user_id", currentUserId);
-      return;
     }
 
-    const hadReaction = post.myReaction !== null;
-    writeLocalReaction(currentUserId, post.id, chosen);
+    const unlikedPool = pool.filter((p) => !p.likedByMe);
+    const hasLowInventory = unlikedPool.length <= LOW_INVENTORY_THRESHOLD;
+    const candidates = hasLowInventory ? pool : unlikedPool;
+
+    const seed = getUserRotationSeed(currentUserId, refreshTrigger);
+    const nowMs = Date.now();
+
+    const scored = candidates.map((post) => {
+      const isFriend = friendIds.has(post.authorId);
+      const isFollowing = followingIds.has(post.authorId);
+      const authorAffinity = engagedAuthorCounts[post.authorId] || 0;
+      const ageHours = Math.max(0, (nowMs - post.createdAtMs) / 3_600_000);
+
+      // Freshness favors brand-new posts while still allowing older/mixed ages
+      const freshnessScore = Math.max(0, 24 - Math.min(24, ageHours * 0.65));
+      const connectionScore = isFriend ? 14 : isFollowing ? 10 : 0;
+      const affinityScore = Math.min(12, authorAffinity * 2.5);
+      const boostBonus = post.isBoosted ? 18 : 0;
+      const seenJitter = seenPostIds.has(post.id) ? -4 : 3;
+      const shuffleNoise =
+        seededUnitRandom(seed, `${post.id}:${refreshTrigger}`) *
+        (mixOrder ? 16 : 7);
+
+      return {
+        post,
+        score:
+          freshnessScore +
+          connectionScore +
+          affinityScore +
+          boostBonus +
+          seenJitter +
+          shuffleNoise,
+      };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+
+    // Space out same-author posts in a playlist-style rotation unless boosted
+    const ordered: NormalizedPost[] = [];
+    const remaining = scored.map((s) => s.post);
+    const recentAuthors: string[] = [];
+
+    while (remaining.length > 0) {
+      let pickIndex = 0;
+      for (let i = 0; i < remaining.length; i += 1) {
+        const candidate = remaining[i];
+        const tooSoonFromSameAuthor =
+          !candidate.isBoosted && recentAuthors.includes(candidate.authorId);
+        if (!tooSoonFromSameAuthor) {
+          pickIndex = i;
+          break;
+        }
+      }
+
+      const [picked] = remaining.splice(pickIndex, 1);
+      ordered.push(picked);
+      recentAuthors.push(picked.authorId);
+      if (recentAuthors.length > 2) {
+        recentAuthors.shift();
+      }
+    }
+
+    return ordered;
+  }, [
+    posts,
+    searchQuery,
+    mediaFilter,
+    currentUserId,
+    refreshTrigger,
+    friendIds,
+    followingIds,
+    engagedAuthorCounts,
+    seenPostIds,
+    mixOrder,
+  ]);
+
+  async function handleToggleLike(post: NormalizedPost) {
+    if (!currentUserId) return;
+    const nextLiked = !post.likedByMe;
 
     setPosts((prev) =>
-      prev.map((p) =>
-        p.id === post.id
+      prev.map((item) =>
+        item.id === post.id
           ? {
-              ...p,
-              myReaction: chosen,
-              reactionCount: hadReaction ? p.reactionCount : p.reactionCount + 1,
+              ...item,
+              likedByMe: nextLiked,
+              likeCount: Math.max(0, item.likeCount + (nextLiked ? 1 : -1)),
             }
-          : p
+          : item
       )
     );
 
-    const { data: existingRow } = await supabase
-      .from("post_reactions")
-      .select("id")
-      .eq("post_id", post.id)
-      .eq("user_id", currentUserId)
-      .maybeSingle();
-
-    if (existingRow) {
-      await supabase
-        .from("post_reactions")
-        .update({ reaction_type: chosen })
-        .eq("post_id", post.id)
-        .eq("user_id", currentUserId);
-    } else {
-      await supabase.from("post_reactions").insert({
-        post_id: post.id,
-        user_id: currentUserId,
-        reaction_type: chosen,
-      });
-    }
-  }
-
-  async function handleToggleSave(post: EnrichedPost) {
-    const supabase = createClient();
-
-    if (post.savedByMe) {
-      setPosts((prev) =>
-        prev.map((p) => (p.id === post.id ? { ...p, savedByMe: false } : p))
+    if (nextLiked) {
+      await supabase.from("post_likes").upsert(
+        {
+          post_id: post.id,
+          user_id: currentUserId,
+        },
+        { onConflict: "post_id,user_id" }
       );
+
+      await notifyPostOrReelLike(supabase, {
+        actorId: currentUserId,
+        actorName: currentUserName,
+        postOwnerId: post.authorId,
+        postId: post.id,
+        isReel: post.mediaType === "reel",
+        postLabel: post.content,
+      });
+    } else {
       await supabase
-        .from("saved_posts")
+        .from("post_likes")
         .delete()
         .eq("post_id", post.id)
         .eq("user_id", currentUserId);
+    }
+  }
+
+  async function loadCommentsForPost(postId: string) {
+    const { data } = await supabase
+      .from("post_comments")
+      .select("*")
+      .eq("post_id", postId)
+      .order("created_at", { ascending: true })
+      .limit(60);
+
+    if (Array.isArray(data)) {
+      const mapped: CommentItem[] = data.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          id: String(r.id || `${Date.now()}`),
+          postId: String(r.post_id || postId),
+          authorId: String(r.user_id || r.author_id || ""),
+          authorName: String(r.author_name || "POJAX User"),
+          body: String(r.body || r.content || ""),
+          parentCommentId:
+            typeof r.parent_comment_id === "string" ? r.parent_comment_id : null,
+          createdAt: String(r.created_at || new Date().toISOString()),
+        };
+      });
+      setCommentsByPost((prev) => ({ ...prev, [postId]: mapped }));
+    }
+  }
+
+  async function handleToggleComments(postId: string) {
+    if (openCommentsPostId === postId) {
+      setOpenCommentsPostId(null);
       return;
+    }
+    setOpenCommentsPostId(postId);
+    await loadCommentsForPost(postId);
+  }
+
+  async function handleSubmitComment(post: NormalizedPost) {
+    if (!currentUserId || submittingCommentId === post.id) return;
+    const rawBody = (commentDrafts[post.id] || "").trim();
+    if (!rawBody) return;
+
+    const activeReply = replyTarget[post.id] || null;
+    setSubmittingCommentId(post.id);
+
+    try {
+      const { data: inserted } = await supabase
+        .from("post_comments")
+        .insert({
+          post_id: post.id,
+          user_id: currentUserId,
+          author_name: currentUserName,
+          body: rawBody,
+          parent_comment_id: activeReply?.id ?? null,
+        })
+        .select("*")
+        .maybeSingle();
+
+      const newComment: CommentItem = {
+        id: String((inserted as Record<string, unknown> | null)?.id || Date.now()),
+        postId: post.id,
+        authorId: currentUserId,
+        authorName: currentUserName,
+        body: rawBody,
+        parentCommentId: activeReply?.id ?? null,
+        createdAt: new Date().toISOString(),
+      };
+
+      setCommentsByPost((prev) => ({
+        ...prev,
+        [post.id]: [...(prev[post.id] || []), newComment],
+      }));
+      setCommentDrafts((prev) => ({ ...prev, [post.id]: "" }));
+      setReplyTarget((prev) => ({ ...prev, [post.id]: null }));
+      setPosts((prev) =>
+        prev.map((item) =>
+          item.id === post.id
+            ? { ...item, commentCount: item.commentCount + 1 }
+            : item
+        )
+      );
+
+      const mentionHandles = extractMentionHandles(rawBody);
+      let mentionedUserIds: string[] = [];
+      if (mentionHandles.length > 0) {
+        const { data: profiles } = await supabase
+          .from("member_public_profiles")
+          .select("user_id, full_name, display_name, username")
+          .limit(100);
+
+        if (Array.isArray(profiles)) {
+          for (const p of profiles as Record<string, unknown>[]) {
+            const uid = String(p.user_id || "");
+            const handle = String(
+              p.username || p.display_name || p.full_name || ""
+            )
+              .toLowerCase()
+              .replace(/\s+/g, "");
+            if (uid && handle && mentionHandles.includes(handle)) {
+              mentionedUserIds.push(uid);
+            }
+          }
+        }
+      }
+
+      await notifyCommentReplyAndMention(supabase, {
+        actorId: currentUserId,
+        actorName: currentUserName,
+        commentAuthorId: activeReply?.authorId || post.authorId,
+        mentionedUserIds,
+        targetUrl: post.mediaType === "reel" ? "/reels" : "/dashboard",
+        contentId: post.id,
+      });
+    } finally {
+      setSubmittingCommentId(null);
+    }
+  }
+
+  async function handleSharePost(post: NormalizedPost) {
+    const sharePath =
+      typeof window !== "undefined"
+        ? `${window.location.origin}${
+            post.mediaType === "reel" ? "/reels" : "/dashboard"
+          }?post=${encodeURIComponent(post.id)}`
+        : `/dashboard?post=${encodeURIComponent(post.id)}`;
+
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(sharePath);
+      }
+    } catch {
+      // Ignore clipboard permission errors
     }
 
     setPosts((prev) =>
-      prev.map((p) => (p.id === post.id ? { ...p, savedByMe: true } : p))
+      prev.map((item) =>
+        item.id === post.id ? { ...item, shareCount: item.shareCount + 1 } : item
+      )
     );
-    await supabase.from("saved_posts").insert({
-      post_id: post.id,
-      user_id: currentUserId,
-    });
-  }
-
-  async function handleAddComment(e: React.FormEvent, postId: string) {
-    e.preventDefault();
-    const draft = (commentDrafts[postId] ?? "").trim();
-    if (!draft) return;
-
-    const supabase = createClient();
-    const { data, error: insertErr } = await supabase
-      .from("post_comments")
-      .insert({
-        post_id: postId,
-        user_id: currentUserId,
-        content: draft,
-      })
-      .select("id, user_id, content, created_at")
-      .single();
-
-    if (!insertErr && data) {
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? {
-                ...p,
-                comments: [
-                  ...p.comments,
-                  {
-                    id: data.id,
-                    user_id: data.user_id,
-                    authorName: currentUserName,
-                    content: data.content,
-                    created_at: data.created_at,
-                  },
-                ],
-              }
-            : p
-        )
-      );
-      setCommentDrafts((prev) => ({ ...prev, [postId]: "" }));
-    }
-  }
-
-  async function handleDeleteOwnPost(postId: string) {
-    const supabase = createClient();
-    const { error: delErr } = await supabase
-      .from("posts")
-      .delete()
-      .eq("id", postId)
-      .eq("user_id", currentUserId);
-
-    if (!delErr) {
-      setPosts((prev) => prev.filter((p) => p.id !== postId));
-    }
+    showToast("Post link copied to clipboard.");
   }
 
   if (loading) {
     return (
       <div className="space-y-3">
-        {[1, 2].map((n) => (
+        {[1, 2, 3].map((n) => (
           <div
             key={n}
-            className="animate-pulse rounded-2xl border border-slate-800 bg-[#0b1628] p-4"
-          >
-            <div className="flex items-center gap-3">
-              <div className="h-10 w-10 rounded-full bg-slate-800" />
-              <div className="space-y-1.5">
-                <div className="h-3.5 w-32 rounded bg-slate-800" />
-                <div className="h-2.5 w-20 rounded bg-slate-800" />
-              </div>
-            </div>
-            <div className="mt-4 h-16 rounded-xl bg-slate-800/70" />
-          </div>
+            className="h-40 animate-pulse rounded-2xl border border-slate-800 bg-[#0b1628]/70 p-4"
+          />
         ))}
       </div>
     );
   }
 
-  if (error) {
+  if (rankedPosts.length === 0) {
     return (
-      <div className="rounded-2xl border border-rose-500/40 bg-[#0b1628] p-5 text-center">
-        <p className="text-sm font-semibold text-rose-300">{error}</p>
-      </div>
-    );
-  }
-
-  if (posts.length === 0) {
-    return (
-      <div className="rounded-2xl border border-slate-800 bg-[#0b1628] p-6 text-center">
-        <p className="text-sm font-bold text-white">
-          Your feed is quiet for now
-        </p>
-        <p className="mt-1 text-xs text-slate-400">
-          Tap WHAT&apos;S ON YOUR MIND above to share a post, photo, or video.
-        </p>
+      <div className="rounded-2xl border border-slate-800 bg-[#0b1628] p-6 text-center text-sm text-slate-400">
+        Your feed is quiet for now.
       </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      {posts.map((post) => {
-        const isLong = post.cleanText.length > 260;
-        const expanded = !!expandedPostIds[post.id];
-        const displayedText =
-          isLong && !expanded
-            ? `${post.cleanText.slice(0, 260)}...`
-            : post.cleanText;
+      {toast && (
+        <div className="rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-4 py-2 text-xs font-semibold text-cyan-200">
+          {toast}
+        </div>
+      )}
 
-        const activeReactionMeta = post.myReaction
-          ? REACTION_OPTIONS.find((r) => r.type === post.myReaction) ?? null
-          : null;
+      {rankedPosts.map((post) => {
+        const comments = commentsByPost[post.id] || [];
+        const activeReply = replyTarget[post.id] || null;
+        const profileHref = post.authorId
+          ? `/profile/${encodeURIComponent(post.authorId)}`
+          : "/dashboard";
 
         return (
           <article
             key={post.id}
-            className="relative overflow-visible rounded-2xl border border-slate-800 bg-[#0b1628] shadow-sm"
+            data-post-id={post.id}
+            ref={attachPostElement}
+            className="space-y-3 rounded-2xl border border-slate-800 bg-[#0b1628] p-4 text-white"
           >
-            <div className="flex items-center justify-between gap-3 border-b border-slate-800/80 px-4 py-3">
-              <Link
-                href={`/member/${post.user_id}`}
-                className="flex min-w-0 items-center gap-3 group"
-              >
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-cyan-500/40 bg-[#050914] text-sm font-black text-cyan-300">
-                  {post.authorName.charAt(0).toUpperCase()}
-                </span>
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-bold text-white group-hover:text-cyan-300">
-                    {post.authorName}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                    <span>{post.visibility || "Public"}</span>
-                    {post.videoCategory && (
-                      <span className="rounded-full border border-cyan-500/30 bg-[#050914] px-2 py-0.5 text-[10px] font-semibold text-cyan-300">
-                        {post.videoCategory}
-                      </span>
-                    )}
-                    {post.isReel && (
-                      <span className="rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold text-cyan-300">
-                        Reel
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </Link>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-medium text-slate-400">
-                  {formatRelativeTime(post.created_at)}
-                </span>
-                {post.user_id === currentUserId && (
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteOwnPost(post.id)}
-                    className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
-                  >
-                    Delete
-                  </button>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <Link
+                  href={profileHref}
+                  className="truncate text-sm font-black text-white hover:text-cyan-300"
+                >
+                  {post.authorName}
+                </Link>
+                {post.hasPojaRedBadge && (
+                  <span className="rounded-full bg-rose-600/20 px-2 py-0.5 text-[10px] font-black text-rose-300">
+                    PojaRed
+                  </span>
+                )}
+                {post.isBoosted && (
+                  <span className="rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-black text-cyan-300">
+                    Boosted
+                  </span>
                 )}
               </div>
+              <span className="shrink-0 text-xs text-slate-400">
+                {post.createdAtLabel}
+              </span>
             </div>
 
-            <div className="p-4">
-              {post.bgClass && !post.resolvedMediaUrl ? (
-                <div
-                  className={`flex min-h-44 items-center justify-center rounded-2xl p-6 text-center text-lg font-bold ${post.bgClass} ${post.fontClass}`}
-                >
-                  {post.cleanText}
-                </div>
-              ) : (
-                post.cleanText && (
-                  <p
-                    className={`whitespace-pre-line text-sm leading-relaxed text-slate-100 ${post.fontClass}`}
-                  >
-                    {displayedText}
-                    {isLong && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedPostIds((prev) => ({
-                            ...prev,
-                            [post.id]: !expanded,
-                          }))
-                        }
-                        className="ml-1.5 font-bold text-cyan-400 hover:underline"
-                      >
-                        {expanded ? "See less" : "See more"}
-                      </button>
-                    )}
-                  </p>
-                )
-              )}
+            {post.content && (
+              <p className="whitespace-pre-line text-sm leading-relaxed text-slate-100">
+                {post.content}
+              </p>
+            )}
 
-              {post.resolvedMediaUrl && post.media_type === "image" && (
-                <img
-                  src={post.resolvedMediaUrl}
-                  alt="Post attachment"
-                  className="mt-3 max-h-[460px] w-full rounded-xl object-cover"
+            {post.mediaUrl &&
+              (post.mediaType === "video" || post.mediaType === "reel") && (
+                <video
+                  src={post.mediaUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="max-h-[420px] w-full rounded-xl bg-black object-contain"
                 />
               )}
 
-              {post.resolvedMediaUrl && post.media_type === "video" && (
-                <div className="mt-3 space-y-1.5">
-                  <video
-                    src={post.resolvedMediaUrl}
-                    controls
-                    className="max-h-[460px] w-full rounded-xl bg-black"
-                  />
-                  <p className="text-right text-xs font-semibold text-slate-400">
-                    👁 {post.viewCount.toLocaleString()} viewers
-                  </p>
-                </div>
-              )}
-            </div>
-
-            {pickerPostId === post.id && (
-              <div className="mx-3 mb-2 flex items-center justify-around rounded-full border border-cyan-500/40 bg-[#050914] px-2 py-1.5 shadow-xl">
-                {REACTION_OPTIONS.map((item) => (
-                  <button
-                    key={item.type}
-                    type="button"
-                    onClick={() => handleSelectReaction(post, item.type)}
-                    className="flex flex-col items-center rounded-full px-2 py-1 transition hover:scale-125"
-                    title={item.label}
-                  >
-                    <span className="text-lg">{item.emoji}</span>
-                    <span className="text-[10px] font-bold text-slate-300">
-                      {item.label}
-                    </span>
-                  </button>
-                ))}
-              </div>
+            {post.mediaUrl && post.mediaType === "image" && (
+              <img
+                src={post.mediaUrl}
+                alt={post.authorName}
+                className="max-h-[420px] w-full rounded-xl bg-[#050914] object-cover"
+              />
             )}
 
-            <div className="grid grid-cols-4 border-t border-slate-800/80 px-2 py-1.5 text-xs font-semibold">
-              <div className="flex items-center justify-center">
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleSelectReaction(post, post.myReaction ?? "like")
-                  }
-                  className={`flex items-center gap-1 rounded-l-xl py-2 pl-2 pr-1 transition ${
-                    activeReactionMeta
-                      ? `${activeReactionMeta.activeColor} font-black`
-                      : "text-white hover:text-slate-300"
-                  }`}
-                >
-                  <span
-                    className={
-                      activeReactionMeta ? "" : "grayscale contrast-200"
-                    }
-                  >
-                    {activeReactionMeta ? activeReactionMeta.emoji : "👍"}
-                  </span>
-                  <span>
-                    {activeReactionMeta ? activeReactionMeta.label : "React"} (
-                    {post.reactionCount})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  aria-label="Choose reaction"
-                  title="Choose reaction (Like, Love, Laugh, Care, Sad, Angry)"
-                  onClick={() =>
-                    setPickerPostId((prev) =>
-                      prev === post.id ? null : post.id
-                    )
-                  }
-                  className="rounded-r-xl px-1.5 py-2 text-[10px] text-slate-400 hover:text-cyan-300"
-                >
-                  ▾
-                </button>
-              </div>
-
+            <div className="flex items-center justify-between border-t border-slate-800/90 pt-2.5 text-xs text-slate-300">
               <button
                 type="button"
-                onClick={() =>
-                  setOpenCommentsPostId((prev) =>
-                    prev === post.id ? null : post.id
-                  )
-                }
-                className="rounded-xl py-2 text-slate-300 transition hover:bg-slate-800/60"
-              >
-                Comment ({post.comments.length})
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  navigator.clipboard?.writeText(
-                    `${window.location.origin}/social`
-                  )
-                }
-                className="rounded-xl py-2 text-slate-300 transition hover:bg-slate-800/60"
-              >
-                Share
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleToggleSave(post)}
-                className={`rounded-xl py-2 transition ${
-                  post.savedByMe
-                    ? "text-cyan-300"
-                    : "text-slate-300 hover:bg-slate-800/60"
+                onClick={() => void handleToggleLike(post)}
+                className={`rounded-xl px-3 py-1.5 font-bold transition ${
+                  post.likedByMe
+                    ? "bg-rose-600/20 text-rose-300"
+                    : "bg-[#050914] text-slate-200 hover:text-cyan-300"
                 }`}
               >
-                {post.savedByMe ? "Saved" : "Save"}
+                {post.likedByMe ? "Liked" : "Like"} ({post.likeCount})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleToggleComments(post.id)}
+                className="rounded-xl bg-[#050914] px-3 py-1.5 font-bold text-slate-200 transition hover:text-cyan-300"
+              >
+                Comment ({post.commentCount})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleSharePost(post)}
+                className="rounded-xl bg-[#050914] px-3 py-1.5 font-bold text-slate-200 transition hover:text-cyan-300"
+              >
+                Share ({post.shareCount})
               </button>
             </div>
 
             {openCommentsPostId === post.id && (
-              <div className="border-t border-slate-800 bg-[#050914] p-3.5 space-y-2.5">
-                {post.comments.map((c) => (
-                  <div
-                    key={c.id}
-                    className="rounded-xl bg-[#0b1628] px-3 py-2 text-xs"
-                  >
-                    <span className="font-bold text-cyan-300">
-                      {c.authorName}:{" "}
-                    </span>
-                    <span className="text-slate-200">{c.content}</span>
+              <div className="space-y-2.5 border-t border-slate-800/90 pt-3">
+                {activeReply && (
+                  <div className="flex items-center justify-between rounded-lg bg-[#050914] px-3 py-1.5 text-[11px] text-cyan-300">
+                    <span>Replying to {activeReply.authorName}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReplyTarget((prev) => ({
+                          ...prev,
+                          [post.id]: null,
+                        }))
+                      }
+                      className="font-bold text-slate-400 hover:text-white"
+                    >
+                      Cancel
+                    </button>
                   </div>
-                ))}
+                )}
 
-                <form
-                  onSubmit={(e) => handleAddComment(e, post.id)}
-                  className="flex gap-2"
-                >
+                <div className="space-y-2">
+                  {comments.map((c) => (
+                    <div
+                      key={c.id}
+                      className="rounded-xl bg-[#050914] px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-cyan-300">
+                          {c.authorName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setReplyTarget((prev) => ({
+                              ...prev,
+                              [post.id]: {
+                                id: c.id,
+                                authorId: c.authorId,
+                                authorName: c.authorName,
+                              },
+                            }))
+                          }
+                          className="text-[11px] font-semibold text-slate-400 hover:text-white"
+                        >
+                          Reply
+                        </button>
+                      </div>
+                      <p className="mt-1 text-slate-200">{c.body}</p>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex gap-2">
                   <input
                     type="text"
-                    value={commentDrafts[post.id] ?? ""}
+                    value={commentDrafts[post.id] || ""}
                     onChange={(e) =>
                       setCommentDrafts((prev) => ({
                         ...prev,
                         [post.id]: e.target.value,
                       }))
                     }
-                    placeholder="Write a comment..."
-                    className="h-9 flex-1 rounded-full border border-slate-700 bg-[#0b1628] px-3.5 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                    placeholder="Write a comment or @mention..."
+                    className="h-9 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 text-xs text-white placeholder-slate-400 focus:border-cyan-400 focus:outline-none"
                   />
                   <button
-                    type="submit"
-                    className="rounded-full bg-cyan-500 px-4 py-1.5 text-xs font-black text-[#050914]"
+                    type="button"
+                    disabled={submittingCommentId === post.id}
+                    onClick={() => void handleSubmitComment(post)}
+                    className="rounded-xl bg-cyan-500 px-3.5 text-xs font-black text-[#050914] disabled:opacity-50"
                   >
-                    Send
+                    Post
                   </button>
-                </form>
+                </div>
               </div>
             )}
           </article>

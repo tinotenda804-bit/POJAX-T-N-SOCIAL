@@ -11,6 +11,11 @@ import MediaCallComposer, {
 } from "@/components/messages/MediaCallComposer";
 import { Coordinates } from "@/lib/pojaxLocation";
 import { MessagePrivacyMode } from "@/components/settings/MessagePrivacyBar";
+import { notifyCommentReplyAndMention } from "@/components/notifications/NotificationsCenter";
+import {
+  getUserProfileHref,
+  resolveAllowedMentionUserIds,
+} from "@/lib/mentions-and-profiles";
 
 type UserThread = {
   userId: string;
@@ -458,12 +463,8 @@ function InlineAudioPlayer({
         ref={audioRef}
         preload="metadata"
         src={src}
-        onLoadedMetadata={() =>
-          setDuration(audioRef.current?.duration || 0)
-        }
-        onTimeUpdate={() =>
-          setCurrentTime(audioRef.current?.currentTime || 0)
-        }
+        onLoadedMetadata={() => setDuration(audioRef.current?.duration || 0)}
+        onTimeUpdate={() => setCurrentTime(audioRef.current?.currentTime || 0)}
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
@@ -693,11 +694,9 @@ export default function MessagesPage() {
   const [blockPromptTarget, setBlockPromptTarget] =
     useState<BlockPromptTarget>(null);
 
-  // Top search icon drawer (live suggestions across friends & all POJAX users)
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Groups state (create group, QR & link instant join, invite/add accept, roles, settings)
   const [groups, setGroups] = useState<ChatGroupItem[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [groupChatOpen, setGroupChatOpen] = useState(false);
@@ -1058,9 +1057,7 @@ export default function MessagesPage() {
           return {
             userId: rm.userId,
             name:
-              rm.userId === authedId
-                ? currentUserName
-                : p?.name || "Member",
+              rm.userId === authedId ? currentUserName : p?.name || "Member",
             handle: p?.handle || "@user",
             avatarUrl: p?.avatarUrl || null,
             role: rm.role,
@@ -1658,7 +1655,6 @@ export default function MessagesPage() {
     [enrichedThreads, followingIds, followerIds]
   );
 
-  // Active direct conversations: friends or threads that have messages/requests
   const activeThreads = useMemo(() => {
     return enrichedThreads
       .filter((t) => {
@@ -1690,7 +1686,11 @@ export default function MessagesPage() {
 
   const suggestedPeople = useMemo(() => {
     return enrichedThreads
-      .filter((t) => !t.blocked && !(followingIds.has(t.userId) && followerIds.has(t.userId)))
+      .filter(
+        (t) =>
+          !t.blocked &&
+          !(followingIds.has(t.userId) && followerIds.has(t.userId))
+      )
       .slice(0, 6);
   }, [enrichedThreads, followingIds, followerIds]);
 
@@ -1933,7 +1933,6 @@ export default function MessagesPage() {
     [markThreadAsRead]
   );
 
-  // GROUP CHAT ACTIONS
   async function handleCreateGroup(e: React.FormEvent) {
     e.preventDefault();
     if (!currentUserId || !newGroupName.trim()) return;
@@ -1990,7 +1989,10 @@ export default function MessagesPage() {
       const found = enrichedThreads.find((t) => t.userId === m.user_id);
       return {
         userId: m.user_id,
-        name: m.user_id === currentUserId ? currentUserName : found?.name || "Member",
+        name:
+          m.user_id === currentUserId
+            ? currentUserName
+            : found?.name || "Member",
         handle: found?.handle || "@user",
         avatarUrl: found?.avatarUrl || null,
         role: m.role,
@@ -2066,8 +2068,7 @@ export default function MessagesPage() {
           id: gid,
           name: String(gr.name || "Group Chat"),
           description: String(gr.description || ""),
-          avatarUrl:
-            typeof gr.avatar_url === "string" ? gr.avatar_url : null,
+          avatarUrl: typeof gr.avatar_url === "string" ? gr.avatar_url : null,
           inviteCode: String(gr.invite_code || cleanCode),
           createdBy: String(gr.created_by || ""),
           membersCanEditInfo: Boolean(gr.members_can_edit_info ?? false),
@@ -2097,10 +2098,7 @@ export default function MessagesPage() {
     setChatNotice(`Joined ${String(gr.name || "group")}.`);
   }
 
-  async function handleRespondGroupInvite(
-    groupId: string,
-    accept: boolean
-  ) {
+  async function handleRespondGroupInvite(groupId: string, accept: boolean) {
     if (!currentUserId) return;
     if (accept) {
       await supabase
@@ -2313,6 +2311,23 @@ export default function MessagesPage() {
         g.id === activeGroup.id ? { ...g, lastMessageText: text } : g
       )
     );
+
+    const allowedMentionIds = await resolveAllowedMentionUserIds(supabase, {
+      text,
+      actorId: currentUserId,
+      followerIds,
+    });
+
+    if (allowedMentionIds.length > 0) {
+      await notifyCommentReplyAndMention(supabase, {
+        actorId: currentUserId,
+        actorName: currentUserName,
+        commentAuthorId: currentUserId,
+        mentionedUserIds: allowedMentionIds,
+        targetUrl: "/messages",
+        contentId: activeGroup.id,
+      });
+    }
   }
 
   function toggleStar(userId: string) {
@@ -2565,6 +2580,28 @@ export default function MessagesPage() {
         setMessages((prev) =>
           prev.map((m) => (m.id === localId ? { ...m, id: inserted.id } : m))
         );
+      }
+
+      if (draft.text.trim()) {
+        const allowedMentionIds = await resolveAllowedMentionUserIds(supabase, {
+          text: draft.text,
+          actorId: currentUserId,
+          followerIds,
+        });
+
+        if (allowedMentionIds.length > 0) {
+          await notifyCommentReplyAndMention(supabase, {
+            actorId: currentUserId,
+            actorName: currentUserName,
+            commentAuthorId: activeThread.userId,
+            mentionedUserIds: allowedMentionIds,
+            targetUrl: "/messages",
+            contentId:
+              inserted && typeof inserted.id === "string"
+                ? inserted.id
+                : localId,
+          });
+        }
       }
     }
   }
@@ -3006,7 +3043,6 @@ export default function MessagesPage() {
       className="min-h-screen text-white transition-colors"
     >
       {groupChatOpen && activeGroup ? (
-        /* GROUP CHAT VIEW (MEMBERS, INVITE LINK & QR, ADMIN VS MEMBER SETTINGS, LEAVE) */
         <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-[#0b1628] px-3 py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -3099,13 +3135,24 @@ export default function MessagesPage() {
                   className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b1628] px-3 py-2"
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <AvatarCircle
-                      name={m.name}
-                      avatarUrl={m.avatarUrl}
-                      sizeClassName="h-8 w-8"
-                    />
+                    <Link
+                      href={getUserProfileHref(m.userId)}
+                      aria-label={`View ${m.name}'s profile`}
+                      className="shrink-0"
+                    >
+                      <AvatarCircle
+                        name={m.name}
+                        avatarUrl={m.avatarUrl}
+                        sizeClassName="h-8 w-8"
+                      />
+                    </Link>
                     <div className="min-w-0">
-                      <p className="truncate font-bold text-white">{m.name}</p>
+                      <Link
+                        href={getUserProfileHref(m.userId)}
+                        className="block truncate font-bold text-white hover:text-[#67e8f9]"
+                      >
+                        {m.name}
+                      </Link>
                       <p className="truncate text-[10px] text-[#67e8f9]">
                         {m.role === "admin" ? "Admin" : "Member"}
                         {m.status === "invited" ? " • Invited" : ""}
@@ -3294,9 +3341,12 @@ export default function MessagesPage() {
                           }`}
                         >
                           {!mine && (
-                            <p className="text-[10px] font-black text-[#67e8f9]">
+                            <Link
+                              href={getUserProfileHref(gm.senderId)}
+                              className="block text-[10px] font-black text-[#67e8f9] hover:underline"
+                            >
                               {gm.senderName}
-                            </p>
+                            </Link>
                           )}
                           <p>{gm.text}</p>
                           <p className="text-right text-[10px] opacity-75">
@@ -3317,7 +3367,7 @@ export default function MessagesPage() {
                   type="text"
                   value={groupMessageInput}
                   onChange={(e) => setGroupMessageInput(e.target.value)}
-                  placeholder={`Message ${activeGroup.name}...`}
+                  placeholder={`Message ${activeGroup.name} or @mention...`}
                   className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
                 />
                 <button
@@ -3331,7 +3381,6 @@ export default function MessagesPage() {
           )}
         </div>
       ) : !chatOpen ? (
-        /* VIEW 1: PEOPLE & GROUPS LIST */
         <div className="mx-auto max-w-2xl pb-24">
           <div
             style={{ backgroundColor: appearance.bgColor }}
@@ -3347,7 +3396,6 @@ export default function MessagesPage() {
               </Link>
 
               <div className="flex items-center gap-2">
-                {/* ICON-ONLY SEARCH BUTTON UP TOP (NO WORD) */}
                 <button
                   type="button"
                   onClick={() => setSearchOpen((prev) => !prev)}
@@ -3444,7 +3492,6 @@ export default function MessagesPage() {
             </div>
           </div>
 
-          {/* LIVE SEARCH SUGGESTIONS (FRIENDS & ALL POJAX USERS) */}
           {searchOpen && (
             <section className="space-y-3 border-b border-slate-800 bg-[#0b1628] px-4 py-3.5">
               <div className="flex items-center justify-between">
@@ -3480,31 +3527,40 @@ export default function MessagesPage() {
                 ) : (
                   liveSearchSuggestions.map((person) => {
                     const fState = getFollowState(person.userId);
+                    const profileHref = getUserProfileHref(person.userId);
                     return (
                       <div
                         key={person.userId}
                         className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-[#050914]"
                       >
-                        <button
-                          type="button"
-                          onClick={() => openPersonChat(person.userId)}
-                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                        >
-                          <AvatarCircle
-                            name={person.name}
-                            avatarUrl={person.avatarUrl}
-                            sizeClassName="h-8 w-8"
-                          />
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <Link
+                            href={profileHref}
+                            aria-label={`View ${person.name}'s profile`}
+                            className="shrink-0"
+                          >
+                            <AvatarCircle
+                              name={person.name}
+                              avatarUrl={person.avatarUrl}
+                              sizeClassName="h-8 w-8"
+                            />
+                          </Link>
                           <div className="min-w-0">
-                            <p className="truncate text-xs font-bold text-white">
+                            <Link
+                              href={profileHref}
+                              className="block truncate text-xs font-bold text-white hover:text-[#67e8f9]"
+                            >
                               {person.name}
-                            </p>
-                            <p className="truncate text-[10px] text-[#06b6d4]">
+                            </Link>
+                            <Link
+                              href={profileHref}
+                              className="block truncate text-[10px] text-[#06b6d4] hover:underline"
+                            >
                               {person.handle}
                               {fState === "friends" ? " • Friends" : ""}
-                            </p>
+                            </Link>
                           </div>
-                        </button>
+                        </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
                           <button
@@ -3557,7 +3613,6 @@ export default function MessagesPage() {
           )}
 
           {filterMode === "groups" ? (
-            /* GROUPS TAB: CREATE GROUP, JOIN VIA LINK/QR, PARTICIPATING GROUPS */
             <div className="space-y-4 px-4 pt-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-black text-white">Group Chats</h2>
@@ -3645,7 +3700,6 @@ export default function MessagesPage() {
                 </form>
               )}
 
-              {/* INSTANT JOIN VIA INVITE LINK OR QR CODE */}
               <div className="flex gap-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3 text-xs">
                 <input
                   type="text"
@@ -3718,7 +3772,6 @@ export default function MessagesPage() {
               )}
             </div>
           ) : (
-            /* DIRECT CONVERSATIONS + SUGGESTED PEOPLE FOR NEW ACCOUNTS */
             <div className="divide-y divide-slate-800/80">
               {loadingUsers ? (
                 <p className="py-10 text-center text-xs text-[#94a3b8]">
@@ -3745,30 +3798,39 @@ export default function MessagesPage() {
                       <div className="divide-y divide-slate-800/70">
                         {suggestedPeople.map((person) => {
                           const fState = getFollowState(person.userId);
+                          const profileHref = getUserProfileHref(person.userId);
                           return (
                             <div
                               key={person.userId}
                               className="flex items-center justify-between gap-2 py-2.5"
                             >
-                              <button
-                                type="button"
-                                onClick={() => openPersonChat(person.userId)}
-                                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                              >
-                                <AvatarCircle
-                                  name={person.name}
-                                  avatarUrl={person.avatarUrl}
-                                  sizeClassName="h-9 w-9"
-                                />
+                              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                <Link
+                                  href={profileHref}
+                                  aria-label={`View ${person.name}'s profile`}
+                                  className="shrink-0"
+                                >
+                                  <AvatarCircle
+                                    name={person.name}
+                                    avatarUrl={person.avatarUrl}
+                                    sizeClassName="h-9 w-9"
+                                  />
+                                </Link>
                                 <div className="min-w-0">
-                                  <p className="truncate text-xs font-bold text-white">
+                                  <Link
+                                    href={profileHref}
+                                    className="block truncate text-xs font-bold text-white hover:text-[#67e8f9]"
+                                  >
                                     {person.name}
-                                  </p>
-                                  <p className="truncate text-[10px] text-[#06b6d4]">
+                                  </Link>
+                                  <Link
+                                    href={profileHref}
+                                    className="block truncate text-[10px] text-[#06b6d4] hover:underline"
+                                  >
                                     {person.handle}
-                                  </p>
+                                  </Link>
                                 </div>
-                              </button>
+                              </div>
 
                               <div className="flex shrink-0 items-center gap-1.5">
                                 <button
@@ -3814,25 +3876,28 @@ export default function MessagesPage() {
                   const hasPendingIncomingReq =
                     incomingReq?.status === "pending" &&
                     incomingReq.senderId === person.userId;
+                  const profileHref = getUserProfileHref(person.userId);
 
                   return (
                     <div
                       key={person.userId}
                       className="flex items-center justify-between gap-2 px-4 py-3 transition hover:bg-[#0b1628]/70"
                     >
-                      <button
-                        type="button"
-                        onClick={() => openPersonChat(person.userId)}
-                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                      >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
                         <div className="relative shrink-0">
-                          <AvatarCircle
-                            name={person.name}
-                            avatarUrl={
-                              canSeePeerDetails ? person.avatarUrl : null
-                            }
-                            sizeClassName="h-11 w-11"
-                          />
+                          <Link
+                            href={profileHref}
+                            aria-label={`View ${person.name}'s profile`}
+                            className="block"
+                          >
+                            <AvatarCircle
+                              name={person.name}
+                              avatarUrl={
+                                canSeePeerDetails ? person.avatarUrl : null
+                              }
+                              sizeClassName="h-11 w-11"
+                            />
+                          </Link>
                           {activeStatusEnabled && canSeePeerDetails && (
                             <span
                               title={person.isOnline ? "Online" : "Offline"}
@@ -3845,11 +3910,15 @@ export default function MessagesPage() {
                           )}
                         </div>
 
-                        <div className="min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() => openPersonChat(person.userId)}
+                          className="min-w-0 flex-1 text-left"
+                        >
                           <div className="flex items-center gap-1.5">
-                            <p className="truncate text-xs font-black text-white">
+                            <span className="truncate text-xs font-black text-white">
                               {person.name}
-                            </p>
+                            </span>
                             {fState === "friends" && (
                               <span className="shrink-0 rounded-full bg-[#06b6d4]/15 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
                                 Friends
@@ -3872,8 +3941,8 @@ export default function MessagesPage() {
                               ? `Request: ${incomingReq.initialMessage}`
                               : person.previewText}
                           </p>
-                        </div>
-                      </button>
+                        </button>
+                      </div>
 
                       {hasUnread && (
                         <span className="min-w-6 shrink-0 rounded-full bg-[#06b6d4] px-2 py-0.5 text-center text-[10px] font-black text-[#050914]">
@@ -3888,7 +3957,6 @@ export default function MessagesPage() {
           )}
         </div>
       ) : (
-        /* VIEW 2: OPEN DIRECT CHAT THREAD */
         <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
           <ChatTopBar
             recipientName={activeThread?.name || "User"}
@@ -3938,12 +4006,35 @@ export default function MessagesPage() {
             }
           />
 
+          {activeThread && (
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-800/80 bg-[#0b1628]/80 px-4 py-1.5 text-[11px]">
+              <span className="truncate text-[#94a3b8]">
+                Chatting with{" "}
+                <Link
+                  href={getUserProfileHref(activeThread.userId)}
+                  className="font-bold text-[#67e8f9] hover:underline"
+                >
+                  {activeThread.name}
+                </Link>
+              </span>
+              <Link
+                href={getUserProfileHref(activeThread.userId)}
+                className="shrink-0 font-bold text-[#67e8f9] hover:underline"
+              >
+                View Profile
+              </Link>
+            </div>
+          )}
+
           {chatSettingsOpen && activeThread && (
             <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
               <div className="flex items-center justify-between pb-1">
-                <span className="font-black text-white">
+                <Link
+                  href={getUserProfileHref(activeThread.userId)}
+                  className="font-black text-white hover:text-[#67e8f9]"
+                >
                   Chat Settings — {activeThread.name}
-                </span>
+                </Link>
                 <button
                   type="button"
                   onClick={() => setChatSettingsOpen(false)}
@@ -4051,7 +4142,13 @@ export default function MessagesPage() {
             activeRequest.senderId === activeThread.userId && (
               <div className="mx-4 mt-2 shrink-0 space-y-2 rounded-2xl border border-[#06b6d4]/40 bg-[#0b1628] p-3 text-xs">
                 <p className="font-bold text-white">
-                  Chat Request from {activeThread.name}
+                  Chat Request from{" "}
+                  <Link
+                    href={getUserProfileHref(activeThread.userId)}
+                    className="text-[#67e8f9] hover:underline"
+                  >
+                    {activeThread.name}
+                  </Link>
                 </p>
                 {activeRequest.initialMessage && (
                   <p className="text-[11px] text-[#94a3b8]">
@@ -4098,7 +4195,13 @@ export default function MessagesPage() {
                 className="mx-4 mt-2 shrink-0 space-y-2 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs"
               >
                 <p className="font-bold text-white">
-                  Request to Open Chat with {activeThread.name}
+                  Request to Open Chat with{" "}
+                  <Link
+                    href={getUserProfileHref(activeThread.userId)}
+                    className="text-[#67e8f9] hover:underline"
+                  >
+                    {activeThread.name}
+                  </Link>
                 </p>
                 <p className="text-[11px] text-[#94a3b8]">
                   Send a chat request or follow back to become friends.
@@ -4219,9 +4322,7 @@ export default function MessagesPage() {
                       onClickCapture={handleMessageClickCapture}
                       style={{ color: appearance.textColor }}
                       className={`max-w-[85%] select-none space-y-2 rounded-2xl px-3.5 py-2.5 transition ${messageFontSizeClass} ${
-                        isMe
-                          ? "bg-[#0e4f63] font-semibold"
-                          : "bg-[#0b1628]"
+                        isMe ? "bg-[#0e4f63] font-semibold" : "bg-[#0b1628]"
                       } ${isSelected ? "ring-2 ring-[#67e8f9]" : ""}`}
                     >
                       {msg.marked && (

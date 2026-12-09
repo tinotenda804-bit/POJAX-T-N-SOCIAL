@@ -5,15 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import Logo from "@/components/Logo";
 import MenuDrawer from "./MenuDrawer";
-import { createClient } from "@/lib/supabase";
 import type { DashboardUserProfile } from "@/lib/dashboard/dashboard-types";
-
-type NotificationRow = {
-  id: number;
-  message: string;
-  is_read: boolean;
-  created_at: string;
-};
 
 type DashboardHeaderProps = {
   user: DashboardUserProfile;
@@ -57,8 +49,6 @@ export default function DashboardHeader({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const [notifications, setNotifications] = useState<NotificationRow[]>([]);
   const [unreadCount, setUnreadCount] = useState(unreadNotifications);
 
   useEffect(() => {
@@ -150,34 +140,6 @@ export default function DashboardHeader({
     }
   }
 
-  async function handleOpenNotifications() {
-    setNotifOpen((prev) => !prev);
-    const supabase = createClient();
-
-    const { data } = await supabase
-      .from("member_notifications")
-      .select("id, message, is_read, created_at")
-      .eq("recipient_id", user.id)
-      .order("created_at", { ascending: false })
-      .limit(12);
-
-    if (data) {
-      setNotifications(data as NotificationRow[]);
-    }
-  }
-
-  async function handleMarkAllRead() {
-    const supabase = createClient();
-    await supabase
-      .from("member_notifications")
-      .update({ is_read: true })
-      .eq("recipient_id", user.id)
-      .eq("is_read", false);
-
-    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
-    setUnreadCount(0);
-  }
-
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
     const trimmed = searchQuery.trim();
@@ -231,12 +193,10 @@ export default function DashboardHeader({
             </div>
           </form>
 
-          {/* Right: Notification Bell, Search Toggle, Menu (≡) */}
+          {/* Right: Notification Bell Link, Search Toggle, Menu (≡) */}
           <div className="relative flex items-center gap-2">
-            {/* Notification Bell */}
-            <button
-              type="button"
-              onClick={handleOpenNotifications}
+            <Link
+              href="/notifications"
               aria-label="Notifications"
               title="Notifications"
               className="relative flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-[#0b1628] text-slate-200 transition hover:border-cyan-500/50 hover:text-cyan-300"
@@ -259,7 +219,7 @@ export default function DashboardHeader({
                   {unreadCount > 9 ? "9+" : unreadCount}
                 </span>
               )}
-            </button>
+            </Link>
 
             {/* Mobile Search Icon */}
             <button
@@ -298,47 +258,6 @@ export default function DashboardHeader({
                 <path d="M4 7h16M4 12h16M4 17h16" strokeLinecap="round" />
               </svg>
             </button>
-
-            {/* Notifications Dropdown Panel */}
-            {notifOpen && (
-              <div className="absolute right-0 top-12 w-80 rounded-2xl border border-cyan-500/30 bg-[#0b1628] p-3.5 shadow-2xl">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                  <span className="text-xs font-black uppercase tracking-wider text-cyan-300">
-                    Notifications
-                  </span>
-                  {unreadCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleMarkAllRead}
-                      className="text-[11px] font-bold text-slate-300 hover:text-cyan-300"
-                    >
-                      Mark all read
-                    </button>
-                  )}
-                </div>
-
-                <div className="mt-2 max-h-72 space-y-2 overflow-y-auto">
-                  {notifications.length === 0 ? (
-                    <p className="py-6 text-center text-xs text-slate-400">
-                      No notifications yet.
-                    </p>
-                  ) : (
-                    notifications.map((n) => (
-                      <div
-                        key={n.id}
-                        className={`rounded-xl border px-3 py-2 text-xs ${
-                          n.is_read
-                            ? "border-slate-800 bg-[#050914]/60 text-slate-400"
-                            : "border-cyan-500/30 bg-[#050914] text-white"
-                        }`}
-                      >
-                        <p>{n.message}</p>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
           </div>
         </div>
 
