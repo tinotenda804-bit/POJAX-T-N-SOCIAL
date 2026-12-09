@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase";
 
 type ComposerTab = "text" | "photo" | "video";
@@ -13,6 +13,8 @@ type PostComposerModalProps = {
   userName: string;
   onPostCreated: () => void;
 };
+
+const SHORT_TEXT_LIMIT = 120;
 
 const TEXT_BACKGROUNDS = [
   { id: "default", label: "Dark Navy", className: "bg-[#050914] text-white" },
@@ -52,7 +54,7 @@ const TEXT_FONTS = [
   { id: "font-sans", label: "Modern Sans" },
   { id: "font-serif", label: "Classic Serif" },
   { id: "font-mono", label: "Clean Mono" },
-  { id: "font-sans font-black tracking-wide", label: "Bold Headline" },
+  { id: "font-sans tracking-wide", label: "Wide Headline" },
 ];
 
 const VIDEO_CATEGORIES = [
@@ -95,11 +97,23 @@ export default function PostComposerModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bgImageInputRef = useRef<HTMLInputElement>(null);
 
+  const trimmedLength = text.trim().length;
+  const isLongTextPost = trimmedLength > SHORT_TEXT_LIMIT;
+
+  useEffect(() => {
+    if (tab === "text" && isLongTextPost) {
+      setSelectedBgId("default");
+      setCustomBgPreview(null);
+    }
+  }, [tab, isLongTextPost]);
+
   if (!open) return null;
 
   const activeBg =
     TEXT_BACKGROUNDS.find((bg) => bg.id === selectedBgId) ??
     TEXT_BACKGROUNDS[0];
+
+  const canUseBackground = tab === "text" && !isLongTextPost;
 
   function handleSelectMedia(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -152,6 +166,10 @@ export default function PostComposerModal({
   function handleSelectCustomTextBg(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (isLongTextPost) {
+      setError("Long posts do not use custom background images.");
+      return;
+    }
     if (!file.type.startsWith("image/")) {
       setError("Please choose an image file for your text post background.");
       return;
@@ -191,7 +209,7 @@ export default function PostComposerModal({
 
     try {
       let uploadedPath: string | null = null;
-      let uploadedBucket: "post-media" | "private-post-media" =
+      const uploadedBucket: "post-media" | "private-post-media" =
         visibility === "public" ? "post-media" : "private-post-media";
 
       if (mediaFile) {
@@ -231,9 +249,9 @@ export default function PostComposerModal({
         }
       }
 
-      // Encode optional text styling & video category cleanly inside content metadata prefix if customized
+      // Long text posts never keep background styling
       const metaTags: string[] = [];
-      if (tab === "text" && selectedBgId !== "default") {
+      if (tab === "text" && !isLongTextPost && selectedBgId !== "default") {
         metaTags.push(`bg:${selectedBgId}`);
       }
       if (tab === "text" && selectedFont !== "font-sans") {
@@ -292,16 +310,16 @@ export default function PostComposerModal({
     >
       <form
         onSubmit={handlePublish}
-        className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-cyan-500/40 bg-[#0b1628] p-5 text-white shadow-2xl"
+        className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-cyan-500/40 bg-[#0b1628] p-5 font-normal text-white shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 id="composer-modal-title" className="text-base font-black">
+          <h2 id="composer-modal-title" className="text-base font-normal">
             Create Post — {userName}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:border-cyan-400 hover:text-white"
+            className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-normal text-slate-300 hover:border-cyan-400 hover:text-white"
           >
             Cancel
           </button>
@@ -325,7 +343,7 @@ export default function PostComposerModal({
                 setMediaFile(null);
                 setMediaPreviewUrl(null);
               }}
-              className={`rounded-xl border py-2 text-xs font-bold transition ${
+              className={`rounded-xl border py-2 text-xs font-normal transition ${
                 tab === item.id
                   ? "border-cyan-400 bg-cyan-500/20 text-cyan-200"
                   : "border-slate-700 bg-[#050914] text-slate-400 hover:text-white"
@@ -339,28 +357,40 @@ export default function PostComposerModal({
         {/* Live Text / Caption Preview */}
         <div className="mt-4">
           {tab === "text" ? (
-            <div
-              style={
-                customBgPreview
-                  ? {
-                      backgroundImage: `linear-gradient(rgba(5,9,20,0.45), rgba(5,9,20,0.45)), url(${customBgPreview})`,
-                      backgroundSize: "cover",
-                      backgroundPosition: "center",
-                    }
-                  : undefined
-              }
-              className={`flex min-h-40 items-center justify-center rounded-2xl border border-slate-700 p-5 transition ${
-                customBgPreview ? "text-white" : activeBg.className
-              }`}
-            >
-              <textarea
-                rows={4}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                placeholder="WHAT'S ON YOUR MIND..."
-                className={`w-full resize-none bg-transparent text-center text-lg placeholder-current/60 focus:outline-none ${selectedFont}`}
-              />
-            </div>
+            canUseBackground ? (
+              <div
+                style={
+                  customBgPreview
+                    ? {
+                        backgroundImage: `linear-gradient(rgba(5,9,20,0.45), rgba(5,9,20,0.45)), url(${customBgPreview})`,
+                        backgroundSize: "cover",
+                        backgroundPosition: "center",
+                      }
+                    : undefined
+                }
+                className={`flex min-h-40 items-center justify-center rounded-2xl border border-slate-700 p-5 transition ${
+                  customBgPreview ? "text-white" : activeBg.className
+                }`}
+              >
+                <textarea
+                  rows={4}
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  placeholder="WHAT'S ON YOUR MIND..."
+                  className={`w-full resize-none bg-transparent text-center text-xl font-normal placeholder-current/60 focus:outline-none sm:text-2xl ${selectedFont}`}
+                />
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-slate-700 bg-[#050914] p-4">
+                <textarea
+                  rows={6}
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  placeholder="WHAT'S ON YOUR MIND..."
+                  className={`w-full resize-none bg-transparent text-left text-sm font-normal leading-relaxed text-slate-100 placeholder-slate-400 focus:outline-none ${selectedFont}`}
+                />
+              </div>
+            )
           ) : (
             <textarea
               rows={3}
@@ -371,7 +401,7 @@ export default function PostComposerModal({
                   ? "Write a caption for your photo..."
                   : "Describe your video or Reel..."
               }
-              className="w-full rounded-xl border border-slate-700 bg-[#050914] p-3.5 text-sm text-white placeholder-slate-400 focus:border-cyan-500 focus:outline-none"
+              className="w-full rounded-xl border border-slate-700 bg-[#050914] p-3.5 text-sm font-normal text-white placeholder-slate-400 focus:border-cyan-500 focus:outline-none"
             />
           )}
         </div>
@@ -379,46 +409,53 @@ export default function PostComposerModal({
         {/* Text Post Background Colors, Background Photo & Font Picker */}
         {tab === "text" && (
           <div className="mt-3.5 space-y-3 rounded-xl border border-slate-800 bg-[#050914] p-3.5">
-            <div>
-              <p className="mb-1.5 text-xs font-bold text-slate-300">
-                Background Color or Upload Background Photo
+            {isLongTextPost ? (
+              <p className="text-xs font-normal text-slate-400">
+                Long posts (over {SHORT_TEXT_LIMIT} characters) stay at normal
+                text size without a background theme.
               </p>
-              <div className="flex flex-wrap items-center gap-2">
-                {TEXT_BACKGROUNDS.map((bg) => (
+            ) : (
+              <div>
+                <p className="mb-1.5 text-xs font-normal text-slate-300">
+                  Background Color or Upload Background Photo (Short posts)
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {TEXT_BACKGROUNDS.map((bg) => (
+                    <button
+                      key={bg.id}
+                      type="button"
+                      title={bg.label}
+                      onClick={() => {
+                        setSelectedBgId(bg.id);
+                        setCustomBgPreview(null);
+                      }}
+                      className={`h-7 w-7 rounded-full border-2 ${bg.className} ${
+                        selectedBgId === bg.id && !customBgPreview
+                          ? "scale-110 border-white"
+                          : "border-slate-600"
+                      }`}
+                    />
+                  ))}
                   <button
-                    key={bg.id}
                     type="button"
-                    title={bg.label}
-                    onClick={() => {
-                      setSelectedBgId(bg.id);
-                      setCustomBgPreview(null);
-                    }}
-                    className={`h-7 w-7 rounded-full border-2 ${bg.className} ${
-                      selectedBgId === bg.id && !customBgPreview
-                        ? "scale-110 border-white"
-                        : "border-slate-600"
-                    }`}
+                    onClick={() => bgImageInputRef.current?.click()}
+                    className="rounded-full border border-cyan-500/40 px-3 py-1 text-[11px] font-normal text-cyan-300 hover:bg-cyan-500/10"
+                  >
+                    + Upload Photo Bg
+                  </button>
+                  <input
+                    ref={bgImageInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleSelectCustomTextBg}
+                    className="hidden"
                   />
-                ))}
-                <button
-                  type="button"
-                  onClick={() => bgImageInputRef.current?.click()}
-                  className="rounded-full border border-cyan-500/40 px-3 py-1 text-[11px] font-bold text-cyan-300 hover:bg-cyan-500/10"
-                >
-                  + Upload Photo Bg
-                </button>
-                <input
-                  ref={bgImageInputRef}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleSelectCustomTextBg}
-                  className="hidden"
-                />
+                </div>
               </div>
-            </div>
+            )}
 
             <div>
-              <p className="mb-1.5 text-xs font-bold text-slate-300">
+              <p className="mb-1.5 text-xs font-normal text-slate-300">
                 Text Font Style
               </p>
               <div className="flex flex-wrap gap-2">
@@ -427,7 +464,7 @@ export default function PostComposerModal({
                     key={font.id}
                     type="button"
                     onClick={() => setSelectedFont(font.id)}
-                    className={`rounded-lg border px-3 py-1.5 text-xs ${font.id} ${
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-normal ${font.id} ${
                       selectedFont === font.id
                         ? "border-cyan-400 bg-cyan-500/20 text-cyan-200"
                         : "border-slate-700 bg-[#0b1628] text-slate-300"
@@ -448,14 +485,14 @@ export default function PostComposerModal({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="rounded-full border border-cyan-500/40 bg-[#0b1628] px-4 py-2 text-xs font-bold text-cyan-300 hover:bg-cyan-500/10"
+                className="rounded-full border border-cyan-500/40 bg-[#0b1628] px-4 py-2 text-xs font-normal text-cyan-300 hover:bg-cyan-500/10"
               >
                 {mediaFile
                   ? `Change ${tab === "photo" ? "Photo" : "Video"}`
                   : `Choose ${tab === "photo" ? "Photo" : "Video"} File`}
               </button>
               {mediaFile && (
-                <span className="truncate pl-2 text-xs text-slate-400">
+                <span className="truncate pl-2 text-xs font-normal text-slate-400">
                   {mediaFile.name}
                 </span>
               )}
@@ -488,7 +525,7 @@ export default function PostComposerModal({
               <div className="space-y-3 border-t border-slate-800 pt-3">
                 {/* Video vs Reel Toggle (5 min max for Reels) */}
                 <div>
-                  <p className="text-xs font-bold text-slate-300">
+                  <p className="text-xs font-normal text-slate-300">
                     Publish Destination
                   </p>
                   <div className="mt-1.5 grid grid-cols-2 gap-2">
@@ -498,13 +535,13 @@ export default function PostComposerModal({
                         setPublishAsReel(false);
                         setError(null);
                       }}
-                      className={`rounded-xl border p-2.5 text-left text-xs ${
+                      className={`rounded-xl border p-2.5 text-left text-xs font-normal ${
                         !publishAsReel
                           ? "border-cyan-400 bg-cyan-500/20 text-cyan-200"
                           : "border-slate-700 bg-[#0b1628] text-slate-400"
                       }`}
                     >
-                      <span className="block font-bold">Standard Video</span>
+                      <span className="block">Standard Video</span>
                       <span className="text-[11px] opacity-80">
                         Appears in Home Feed with viewer count
                       </span>
@@ -520,15 +557,13 @@ export default function PostComposerModal({
                           );
                         }
                       }}
-                      className={`rounded-xl border p-2.5 text-left text-xs ${
+                      className={`rounded-xl border p-2.5 text-left text-xs font-normal ${
                         publishAsReel
                           ? "border-cyan-400 bg-cyan-500/20 text-cyan-200"
                           : "border-slate-700 bg-[#0b1628] text-slate-400"
                       }`}
                     >
-                      <span className="block font-bold">
-                        Also Publish to Reels
-                      </span>
+                      <span className="block">Also Publish to Reels</span>
                       <span className="text-[11px] opacity-80">
                         Max duration: 5 minutes
                       </span>
@@ -540,7 +575,7 @@ export default function PostComposerModal({
                 <div>
                   <label
                     htmlFor="video-category-select"
-                    className="block text-xs font-bold text-slate-300"
+                    className="block text-xs font-normal text-slate-300"
                   >
                     Video Category (Required)
                   </label>
@@ -548,7 +583,7 @@ export default function PostComposerModal({
                     id="video-category-select"
                     value={videoCategory}
                     onChange={(e) => setVideoCategory(e.target.value)}
-                    className="mt-1.5 w-full rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-sm text-white focus:border-cyan-500 focus:outline-none"
+                    className="mt-1.5 w-full rounded-xl border border-slate-700 bg-[#0b1628] px-3 py-2 text-sm font-normal text-white focus:border-cyan-500 focus:outline-none"
                   >
                     <option value="">Select a category...</option>
                     {VIDEO_CATEGORIES.map((cat) => (
@@ -564,7 +599,7 @@ export default function PostComposerModal({
         )}
 
         {error && (
-          <p className="mt-3 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-xs font-semibold text-rose-300">
+          <p className="mt-3 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-xs font-normal text-rose-300">
             {error}
           </p>
         )}
@@ -577,7 +612,7 @@ export default function PostComposerModal({
               setVisibility(e.target.value as "public" | "followers")
             }
             aria-label="Post audience visibility"
-            className="rounded-full border border-slate-700 bg-[#050914] px-3.5 py-2 text-xs font-semibold text-slate-200 focus:border-cyan-500 focus:outline-none"
+            className="rounded-full border border-slate-700 bg-[#050914] px-3.5 py-2 text-xs font-normal text-slate-200 focus:border-cyan-500 focus:outline-none"
           >
             <option value="public">Public (Everyone)</option>
             <option value="followers">Followers Only</option>
@@ -586,7 +621,7 @@ export default function PostComposerModal({
           <button
             type="submit"
             disabled={publishing}
-            className="rounded-full bg-cyan-500 px-6 py-2.5 text-xs font-black text-[#050914] transition hover:bg-cyan-300 disabled:opacity-50"
+            className="rounded-full bg-cyan-500 px-6 py-2.5 text-xs font-normal text-[#050914] transition hover:bg-cyan-300 disabled:opacity-50"
           >
             {publishing ? "Publishing..." : "Publish Post"}
           </button>

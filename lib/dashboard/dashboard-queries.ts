@@ -5,6 +5,44 @@ import type {
   SuggestedMemberItem,
 } from "./dashboard-types";
 
+function isPlaceholderLabel(val: string | null | undefined): boolean {
+  if (!val) return true;
+  const clean = val.trim().toLowerCase();
+  return (
+    !clean ||
+    clean === "pojax user" ||
+    clean === "pojax member" ||
+    clean === "member" ||
+    clean === "user"
+  );
+}
+
+function pickNameFromSources(params: {
+  id: string;
+  candidates: (string | null | undefined)[];
+  username?: string | null;
+  email?: string | null;
+}): string {
+  const { id, candidates, username, email } = params;
+
+  for (const candidate of candidates) {
+    if (!isPlaceholderLabel(candidate)) {
+      return candidate!.trim();
+    }
+  }
+
+  if (username && username.trim()) {
+    const clean = username.trim().replace(/^@+/, "");
+    if (!isPlaceholderLabel(clean)) return clean;
+  }
+
+  if (email && email.includes("@")) {
+    return email.split("@")[0];
+  }
+
+  return `Account ${id.slice(0, 6)}`;
+}
+
 export async function fetchAuthenticatedDashboardUser(): Promise<DashboardUserProfile | null> {
   const supabase = createClient();
   const { data: authData, error: authError } = await supabase.auth.getUser();
@@ -15,31 +53,48 @@ export async function fetchAuthenticatedDashboardUser(): Promise<DashboardUserPr
 
   const authUser = authData.user;
 
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("full_name, username, avatar_url, country, current_location")
-    .eq("id", authUser.id)
-    .maybeSingle();
+  const [privRes, pubRes] = await Promise.all([
+    supabase.from("profiles").select("*").eq("id", authUser.id).maybeSingle(),
+    supabase
+      .from("member_public_profiles")
+      .select("*")
+      .eq("user_id", authUser.id)
+      .maybeSingle(),
+  ]);
 
-  const metadataName =
-    profile?.full_name ||
-    authUser.user_metadata?.display_name ||
-    authUser.user_metadata?.full_name ||
-    authUser.user_metadata?.name;
+  const priv = (privRes.data ?? {}) as Record<string, unknown>;
+  const pub = (pubRes.data ?? {}) as Record<string, unknown>;
 
-  const emailPrefix = authUser.email?.split("@")[0] || "POJAX Member";
+  const resolvedName = pickNameFromSources({
+    id: authUser.id,
+    candidates: [
+      priv.full_name as string | undefined,
+      priv.display_name as string | undefined,
+      pub.full_name as string | undefined,
+      pub.display_name as string | undefined,
+      authUser.user_metadata?.display_name as string | undefined,
+      authUser.user_metadata?.full_name as string | undefined,
+      authUser.user_metadata?.name as string | undefined,
+    ],
+    username: String(priv.username || pub.username || ""),
+    email: authUser.email,
+  });
 
   return {
     id: authUser.id,
     email: authUser.email ?? "",
-    displayName:
-      typeof metadataName === "string" && metadataName.trim()
-        ? metadataName.trim()
-        : emailPrefix,
-    username: profile?.username ?? null,
-    avatarUrl: profile?.avatar_url ?? null,
-    country: profile?.country ?? null,
-    currentLocation: profile?.current_location ?? null,
+    displayName: resolvedName,
+    username:
+      typeof (priv.username ?? pub.username) === "string"
+        ? String(priv.username ?? pub.username)
+        : null,
+    avatarUrl:
+      typeof (priv.avatar_url ?? pub.avatar_url) === "string"
+        ? String(priv.avatar_url ?? pub.avatar_url)
+        : null,
+    country: typeof priv.country === "string" ? priv.country : null,
+    currentLocation:
+      typeof priv.current_location === "string" ? priv.current_location : null,
   };
 }
 
@@ -69,7 +124,7 @@ export async function fetchSuggestedMembers(
   const [{ data: members }, { data: followingRows }] = await Promise.all([
     supabase
       .from("member_public_profiles")
-      .select("user_id, display_name")
+      .select("*")
       .neq("user_id", currentUserId)
       .limit(6),
     supabase
@@ -86,14 +141,29 @@ export async function fetchSuggestedMembers(
     (followingRows ?? []).map((row) => row.following_id)
   );
 
-  return members.map((member) => ({
-    id: member.user_id,
-    displayName: member.display_name?.trim() || "POJAX Member",
-    username: null,
-    avatarUrl: null,
-    subtitle: "POJAX Member",
-    isFollowing: followingSet.has(member.user_id),
-  }));
+  return (members as Record<string, unknown>[]).map((member) => {
+    const uid = String(member.user_id || member.id || "");
+    const name = pickNameFromSources({
+      id: uid,
+      candidates: [
+        member.display_name as string | undefined,
+        member.full_name as string | undefined,
+        member.name as string | undefined,
+      ],
+      username: member.username as string | undefined,
+    });
+
+    return {
+      id: uid,
+      displayName: name,
+      username:
+        typeof member.username === "string" ? member.username : null,
+      avatarUrl:
+        typeof member.avatar_url === "string" ? member.avatar_url : null,
+      subtitle: name,
+      isFollowing: followingSet.has(uid),
+    };
+  });
 }
 
 export async function fetchSuggestedGroups(): Promise<SuggestedGroupItem[]> {
@@ -110,7 +180,7 @@ export async function fetchSuggestedGroups(): Promise<SuggestedGroupItem[]> {
 
   return groups.map((group) => ({
     id: group.id,
-    name: group.name || "POJAX Community",
+    name: group.name || "Community",
     memberCount: 0,
     category: group.category ?? null,
   }));

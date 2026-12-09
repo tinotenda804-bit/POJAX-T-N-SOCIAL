@@ -395,7 +395,7 @@ export default function DashboardPage() {
       <div className="flex min-h-screen items-center justify-center bg-[#050914] text-cyan-400">
         <div className="text-center">
           <div className="mx-auto h-10 w-10 animate-spin rounded-full border-4 border-slate-800 border-t-cyan-400" />
-          <p className="mt-4 text-sm text-slate-300">
+          <p className="mt-4 text-sm font-normal text-slate-300">
             Loading your POJAX dashboard...
           </p>
         </div>
@@ -417,9 +417,9 @@ export default function DashboardPage() {
       onOpenLiveStudio={() => setLiveStudioOpen(true)}
       onOpenServiceInfo={(service) => setServiceModal(service)}
     >
-      <div className="mx-auto max-w-2xl space-y-4">
+      <div className="mx-auto max-w-2xl space-y-4 font-normal">
         {statusMessageToast && (
-          <div className="rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-4 py-2.5 text-xs font-semibold text-cyan-200">
+          <div className="rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-4 py-2.5 text-xs font-normal text-cyan-200">
             {statusMessageToast}
           </div>
         )}
@@ -429,7 +429,7 @@ export default function DashboardPage() {
           <button
             type="button"
             onClick={() => setComposerOpen(true)}
-            className="w-full rounded-2xl border border-cyan-500/40 bg-[#0b1628] px-4 py-3.5 text-center text-xs font-black tracking-[0.14em] text-slate-100 shadow-sm transition hover:border-cyan-400 hover:text-cyan-300"
+            className="w-full rounded-2xl border border-cyan-500/40 bg-[#0b1628] px-4 py-3.5 text-center text-xs font-normal tracking-[0.14em] text-slate-100 shadow-sm transition hover:border-cyan-400 hover:text-cyan-300"
           >
             WHAT&apos;S ON YOUR MIND............
           </button>
@@ -481,17 +481,17 @@ export default function DashboardPage() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm"
         >
           <div className="w-full max-w-md rounded-2xl border border-cyan-500/40 bg-[#0b1628] p-5 text-white shadow-2xl">
-            <h2 className="text-base font-black text-cyan-300">
+            <h2 className="text-base font-normal text-cyan-300">
               {serviceModal.title}
             </h2>
-            <p className="mt-2.5 text-sm leading-relaxed text-slate-300">
+            <p className="mt-2.5 text-sm font-normal leading-relaxed text-slate-300">
               {serviceModal.description}
             </p>
             <div className="mt-5 flex justify-end">
               <button
                 type="button"
                 onClick={() => setServiceModal(null)}
-                className="rounded-full bg-cyan-500 px-5 py-2 text-xs font-black text-[#050914] hover:bg-cyan-300"
+                className="rounded-full bg-cyan-500 px-5 py-2 text-xs font-normal text-[#050914] hover:bg-cyan-300"
               >
                 Got it
               </button>

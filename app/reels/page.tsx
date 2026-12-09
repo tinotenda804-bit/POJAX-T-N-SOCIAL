@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 import { resolveAllowedMentionUserIds } from "@/lib/mentions-and-profiles";
+import { syncGroupedLikeNotification } from "@/lib/dashboard/engagement-utils";
 
 type Reaction =
   | "like"
@@ -1527,6 +1528,19 @@ export default function ReelsPage() {
       );
       if (rxErr) {
         setError(rxErr.message);
+        return;
+      }
+
+      if (!previous) {
+        await syncGroupedLikeNotification({
+          supabase,
+          ownerId: current.user_id,
+          itemId: reelId,
+          targetLabel: "reels",
+          likerUserId: userId,
+          likerDisplayName: myName,
+          isAddingLike: true,
+        });
       }
     }
   }
@@ -1559,6 +1573,16 @@ export default function ReelsPage() {
           .delete()
           .eq("reel_id", reelId)
           .eq("user_id", userId);
+
+        await syncGroupedLikeNotification({
+          supabase,
+          ownerId: current.user_id,
+          itemId: reelId,
+          targetLabel: "reels",
+          likerUserId: userId,
+          likerDisplayName: myName,
+          isAddingLike: false,
+        });
       }
     } else {
       await chooseReaction(reelId, "like");
