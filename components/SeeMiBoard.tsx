@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import { createClient } from "@/lib/supabase";
+import ProfileLink from "@/components/ProfileLink";
 
 export type SeeMiPrivacyMode =
   | "everyone"
@@ -1131,7 +1131,6 @@ export default function SeeMiBoard({
 
   const activeSlideId = currentSlide?.id ?? null;
 
-  // Play video, photo+music as video story, MP3 music, and voice over reliably
   useEffect(() => {
     const vid = viewerVideoRef.current;
     const musicEl = musicAudioRef.current;
@@ -1291,7 +1290,6 @@ export default function SeeMiBoard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSlideId, viewerIndex]);
 
-  // Hold to pause, release to continue playing
   function handleHoldStart() {
     setHoldingToPause(true);
     viewerVideoRef.current?.pause();
@@ -1516,7 +1514,6 @@ export default function SeeMiBoard({
         }
       }
 
-      // Photo uploaded with music is converted into a video status item
       const storedMediaType: SeeMiMediaType =
         mediaType === "photo" && musicUrl ? "video" : mediaType;
 
@@ -1861,44 +1858,35 @@ export default function SeeMiBoard({
             <div className="relative flex items-start justify-between gap-2">
               <div className="flex min-w-0 flex-col gap-1.5">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <Link
-                    href={`/profile/${currentSlide.user_id}`}
-                    onClick={() => setViewerAuthorId(null)}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-sky-400 bg-slate-800"
+                  <ProfileLink
+                    userId={currentSlide.user_id}
+                    name={currentSlide.author_name}
+                    avatarUrl={currentSlide.author_avatar}
+                    avatarSizeClass="h-10 w-10"
+                    ringClass="ring-1 ring-sky-400"
+                    onNavigate={() => {
+                      setMenuOpen(false);
+                      setViewerAuthorId(null);
+                    }}
                   >
-                    {currentSlide.author_avatar ? (
-                      <img
-                        src={currentSlide.author_avatar}
-                        alt={currentSlide.author_name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <span className="text-sm font-bold">
-                        {currentSlide.author_name.charAt(0).toUpperCase()}
-                      </span>
-                    )}
-                  </Link>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <Link
-                        href={`/profile/${currentSlide.user_id}`}
-                        onClick={() => setViewerAuthorId(null)}
-                        className="truncate text-sm font-bold hover:underline"
-                      >
-                        {currentSlide.author_name}
-                      </Link>
-                      <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-bold text-sky-200">
-                        {viewerIndex + 1} of {activeAuthorGroup.items.length}
-                      </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-sm font-bold text-white group-hover:text-sky-300 group-hover:underline">
+                          {currentSlide.author_name}
+                        </span>
+                        <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                          {viewerIndex + 1} of {activeAuthorGroup.items.length}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        {PRIVACY_LABELS[currentSlide.privacy_mode].title} ·{" "}
+                        {formatTimeRemaining(
+                          currentSlide.created_at,
+                          currentSlide.expires_at
+                        )}
+                      </p>
                     </div>
-                    <p className="text-[11px] text-slate-300">
-                      {PRIVACY_LABELS[currentSlide.privacy_mode].title} ·{" "}
-                      {formatTimeRemaining(
-                        currentSlide.created_at,
-                        currentSlide.expires_at
-                      )}
-                    </p>
-                  </div>
+                  </ProfileLink>
                 </div>
 
                 {/* Music file name in top-left position: transparent bg with thin outline border */}
