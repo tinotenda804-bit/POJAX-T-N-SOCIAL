@@ -1,11 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 import AvatarCircle from "@/components/pojax/AvatarCircle";
 import ConfirmDeleteModal from "@/components/pojax/ConfirmDeleteModal";
-import PojaxNavBar from "@/components/pojax/PojaxNavBar";
 
 type ConnectionPerson = {
   userId: string;
@@ -13,18 +12,23 @@ type ConnectionPerson = {
   username: string;
   avatarUrl: string | null;
   status: string;
+  followsYouBack?: boolean;
 };
 
-type ConnectionTab = "following" | "followers" | "requests";
+type ConnectionTab = "following" | "followers" | "friends" | "find_people";
 
 export default function ConnectionsPage() {
   const [supabase] = useState(() => createClient());
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ConnectionTab>("following");
+
   const [followingList, setFollowingList] = useState<ConnectionPerson[]>([]);
   const [followersList, setFollowersList] = useState<ConnectionPerson[]>([]);
-  const [requestsList, setRequestsList] = useState<ConnectionPerson[]>([]);
+  const [friendsList, setFriendsList] = useState<ConnectionPerson[]>([]);
+  const [findPeopleList, setFindPeopleList] = useState<ConnectionPerson[]>([]);
+
   const [loading, setLoading] = useState(true);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<{
     targetUserId: string;
@@ -32,7 +36,7 @@ export default function ConnectionsPage() {
     direction: "outgoing" | "incoming";
   } | null>(null);
 
-  async function loadConnections() {
+  const loadConnections = useCallback(async () => {
     setLoading(true);
     setStatusMessage(null);
 
@@ -45,10 +49,9 @@ export default function ConnectionsPage() {
         setCurrentUserId(null);
         setFollowingList([]);
         setFollowersList([]);
-        setRequestsList([]);
-        setStatusMessage(
-          "Log in to view your followers, following, and requests."
-        );
+        setFriendsList([]);
+        setFindPeopleList([]);
+        setStatusMessage("Log in to view your connections and find people.");
         setLoading(false);
         return;
       }
@@ -58,6 +61,7 @@ export default function ConnectionsPage() {
       const [
         { data: outgoingRows, error: outErr },
         { data: incomingRows, error: inErr },
+        { data: allProfiles, error: profErr },
       ] = await Promise.all([
         supabase
           .from("member_follows")
@@ -67,61 +71,72 @@ export default function ConnectionsPage() {
           .from("member_follows")
           .select("follower_id, status")
           .eq("followed_id", user.id),
+        supabase.from("member_public_profiles").select("*").limit(200),
       ]);
 
-      if (outErr || inErr) {
+      if (outErr || inErr || profErr) {
         setStatusMessage(
-          outErr?.message || inErr?.message || "Could not load follows."
+          outErr?.message ||
+            inErr?.message ||
+            profErr?.message ||
+            "Could not load connections."
         );
         setLoading(false);
         return;
       }
 
-      const outgoing = outgoingRows || [];
-      const incoming = incomingRows || [];
+      // Deduplicate IDs strictly so one person is never double-counted
+      const outgoingStatusByUser = new Map<string, string>();
+      for (const r of outgoingRows || []) {
+        const uid = String(r.followed_id || "").trim();
+        if (!uid || uid === user.id) continue;
+        if (!outgoingStatusByUser.has(uid)) {
+          outgoingStatusByUser.set(uid, String(r.status || "accepted"));
+        }
+      }
 
-      const relatedIds = Array.from(
-        new Set([
-          ...outgoing.map((r) => String(r.followed_id)),
-          ...incoming.map((r) => String(r.follower_id)),
-        ])
-      ).filter(Boolean);
+      const incomingStatusByUser = new Map<string, string>();
+      for (const r of incomingRows || []) {
+        const uid = String(r.follower_id || "").trim();
+        if (!uid || uid === user.id) continue;
+        if (!incomingStatusByUser.has(uid)) {
+          incomingStatusByUser.set(uid, String(r.status || "accepted"));
+        }
+      }
 
       const profileMap = new Map<
         string,
         { displayName: string; username: string; avatarUrl: string | null }
       >();
 
-      if (relatedIds.length > 0) {
-        const { data: profiles } = await supabase
-          .from("member_public_profiles")
-          .select("*")
-          .in("user_id", relatedIds);
+      for (const row of allProfiles || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.user_id || r.id || "").trim();
+        if (!uid || profileMap.has(uid)) continue;
 
-        for (const row of profiles || []) {
-          const r = row as Record<string, unknown>;
-          const uid = String(r.user_id || r.id || "").trim();
-          if (!uid) continue;
-          profileMap.set(uid, {
-            displayName: String(
-              r.display_name ||
-                r.full_name ||
-                r.name ||
-                r.username ||
-                "POJAX Account"
-            ).trim(),
-            username: String(r.username || "")
-              .trim()
-              .replace(/^@+/, ""),
-            avatarUrl:
-              typeof r.avatar_url === "string" && r.avatar_url.trim()
-                ? r.avatar_url.trim()
-                : null,
-          });
-        }
+        profileMap.set(uid, {
+          displayName: String(
+            r.display_name ||
+              r.full_name ||
+              r.name ||
+              r.username ||
+              "POJAX Account"
+          ).trim(),
+          username: String(r.username || "")
+            .trim()
+            .replace(/^@+/, ""),
+          avatarUrl:
+            typeof r.avatar_url === "string" && r.avatar_url.trim()
+              ? r.avatar_url.trim()
+              : null,
+        });
       }
 
-      const mapPerson = (uid: string, status: string): ConnectionPerson => {
+      const buildPerson = (
+        uid: string,
+        status: string,
+        followsYouBack = false
+      ): ConnectionPerson => {
         const info = profileMap.get(uid);
         return {
           userId: uid,
@@ -129,22 +144,53 @@ export default function ConnectionsPage() {
           username: info?.username || "",
           avatarUrl: info?.avatarUrl || null,
           status,
+          followsYouBack,
         };
       };
 
-      setFollowingList(
-        outgoing.map((r) => mapPerson(String(r.followed_id), String(r.status)))
+      const nextFollowing: ConnectionPerson[] = [];
+      for (const [uid, st] of outgoingStatusByUser.entries()) {
+        nextFollowing.push(
+          buildPerson(uid, st, incomingStatusByUser.has(uid))
+        );
+      }
+
+      const nextFollowers: ConnectionPerson[] = [];
+      for (const [uid, st] of incomingStatusByUser.entries()) {
+        if (st !== "declined" && st !== "blocked") {
+          nextFollowers.push(
+            buildPerson(uid, st, outgoingStatusByUser.has(uid))
+          );
+        }
+      }
+
+      // Friends = mutual follow (you follow them AND they follow you)
+      const nextFriends: ConnectionPerson[] = [];
+      for (const [uid] of outgoingStatusByUser.entries()) {
+        if (incomingStatusByUser.has(uid)) {
+          nextFriends.push(buildPerson(uid, "friends", true));
+        }
+      }
+
+      // Find People = everyone else not yet in outgoing following list
+      const nextFindPeople: ConnectionPerson[] = [];
+      for (const [uid] of profileMap.entries()) {
+        if (uid === user.id) continue;
+        if (outgoingStatusByUser.has(uid)) continue;
+        nextFindPeople.push(
+          buildPerson(uid, "suggested", incomingStatusByUser.has(uid))
+        );
+      }
+
+      // Put people who already follow you at the front of Find People
+      nextFindPeople.sort(
+        (a, b) => Number(Boolean(b.followsYouBack)) - Number(Boolean(a.followsYouBack))
       );
-      setFollowersList(
-        incoming
-          .filter((r) => r.status === "accepted")
-          .map((r) => mapPerson(String(r.follower_id), String(r.status)))
-      );
-      setRequestsList(
-        incoming
-          .filter((r) => r.status === "pending")
-          .map((r) => mapPerson(String(r.follower_id), String(r.status)))
-      );
+
+      setFollowingList(nextFollowing);
+      setFollowersList(nextFollowers);
+      setFriendsList(nextFriends);
+      setFindPeopleList(nextFindPeople);
     } catch (err) {
       setStatusMessage(
         err instanceof Error ? err.message : "Failed to load connections."
@@ -152,21 +198,27 @@ export default function ConnectionsPage() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [supabase]);
 
   useEffect(() => {
     void loadConnections();
-  }, []);
+  }, [loadConnections]);
 
-  async function handleAcceptRequest(followerId: string) {
-    if (!currentUserId) return;
+  async function handleFollowPerson(targetUserId: string) {
+    if (!currentUserId || busyUserId) return;
+    setBusyUserId(targetUserId);
     setStatusMessage(null);
 
-    const { error } = await supabase
-      .from("member_follows")
-      .update({ status: "accepted" })
-      .eq("follower_id", followerId)
-      .eq("followed_id", currentUserId);
+    const { error } = await supabase.from("member_follows").upsert(
+      {
+        follower_id: currentUserId,
+        followed_id: targetUserId,
+        status: "accepted",
+      },
+      { onConflict: "follower_id,followed_id" }
+    );
+
+    setBusyUserId(null);
 
     if (error) {
       setStatusMessage(error.message);
@@ -208,62 +260,151 @@ export default function ConnectionsPage() {
     await loadConnections();
   }
 
-  const activeItems =
-    activeTab === "following"
-      ? followingList
-      : activeTab === "followers"
-      ? followersList
-      : requestsList;
+  const activeItems = useMemo(() => {
+    if (activeTab === "following") return followingList;
+    if (activeTab === "followers") return followersList;
+    if (activeTab === "friends") return friendsList;
+    return findPeopleList;
+  }, [activeTab, followingList, followersList, friendsList, findPeopleList]);
 
   return (
     <main className="min-h-screen bg-[#050914] px-4 py-6 text-white">
-      <div className="mx-auto max-w-2xl space-y-5">
-        <PojaxNavBar />
-
+      <div className="mx-auto max-w-2xl space-y-4">
         <div className="rounded-2xl border border-slate-700 bg-[#0b1628] p-4">
           <h1 className="text-xl font-black tracking-tight text-white">
-            Member <span className="text-[#06b6d4]">Connections</span>
+            <span className="text-[#06b6d4]">Connections</span>
           </h1>
-          <p className="text-xs text-[#94a3b8]">
-            Manage following, followers, and follow requests
-          </p>
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveTab("following")}
-            className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
-              activeTab === "following"
-                ? "bg-[#06b6d4] text-[#050914]"
-                : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
-            }`}
-          >
-            Following ({followingList.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("followers")}
-            className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
-              activeTab === "followers"
-                ? "bg-[#06b6d4] text-[#050914]"
-                : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
-            }`}
-          >
-            Followers ({followersList.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("requests")}
-            className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
-              activeTab === "requests"
-                ? "bg-[#06b6d4] text-[#050914]"
-                : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
-            }`}
-          >
-            Requests ({requestsList.length})
-          </button>
+        <div className="space-y-2">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab("following")}
+              className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
+                activeTab === "following"
+                  ? "bg-[#06b6d4] text-[#050914]"
+                  : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
+              }`}
+            >
+              Following
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("followers")}
+              className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
+                activeTab === "followers"
+                  ? "bg-[#06b6d4] text-[#050914]"
+                  : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
+              }`}
+            >
+              Followers
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("friends")}
+              className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
+                activeTab === "friends"
+                  ? "bg-[#06b6d4] text-[#050914]"
+                  : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
+              }`}
+            >
+              Friends
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("find_people")}
+              className={`rounded-full px-4 py-1.5 text-xs font-bold transition ${
+                activeTab === "find_people"
+                  ? "bg-[#06b6d4] text-[#050914]"
+                  : "bg-[#0b1628] text-[#94a3b8] hover:text-[#67e8f9]"
+              }`}
+            >
+              Find People
+            </button>
+          </div>
+
+          {/* Count displayed below the first button (Following) */}
+          <div className="flex flex-wrap items-center gap-3 px-1 text-xs font-bold text-[#94a3b8]">
+            <span
+              className={
+                activeTab === "following" ? "text-[#67e8f9]" : "text-slate-300"
+              }
+            >
+              Following: {followingList.length}
+            </span>
+            <span>•</span>
+            <span
+              className={
+                activeTab === "followers" ? "text-[#67e8f9]" : "text-slate-300"
+              }
+            >
+              Followers: {followersList.length}
+            </span>
+            <span>•</span>
+            <span
+              className={
+                activeTab === "friends" ? "text-[#67e8f9]" : "text-slate-300"
+              }
+            >
+              Friends: {friendsList.length}
+            </span>
+          </div>
         </div>
+
+        {/* Scrollable Find People strip like Dashboard */}
+        {activeTab === "find_people" && !loading && findPeopleList.length > 0 && (
+          <section className="rounded-2xl border border-slate-700 bg-[#0b1628] p-4">
+            <div className="mb-2.5 flex items-center justify-between">
+              <h2 className="text-xs font-black uppercase tracking-wider text-[#67e8f9]">
+                Find People
+              </h2>
+              <span className="text-[11px] text-[#94a3b8]">
+                Scroll &rarr;
+              </span>
+            </div>
+
+            <div className="flex gap-3 overflow-x-auto pb-2">
+              {findPeopleList.map((person) => (
+                <div
+                  key={`strip-${person.userId}`}
+                  className="flex w-40 shrink-0 flex-col items-center justify-between rounded-2xl border border-slate-800 bg-[#050914] p-3 text-center"
+                >
+                  <Link
+                    href={`/member/${encodeURIComponent(person.userId)}`}
+                    className="flex flex-col items-center"
+                  >
+                    <AvatarCircle
+                      name={person.displayName}
+                      avatarUrl={person.avatarUrl}
+                      sizeClassName="h-12 w-12"
+                    />
+                    <p className="mt-2 line-clamp-1 text-xs font-bold text-white hover:text-[#67e8f9]">
+                      {person.displayName}
+                    </p>
+                    {person.username && (
+                      <p className="line-clamp-1 text-[11px] text-[#06b6d4]">
+                        @{person.username}
+                      </p>
+                    )}
+                  </Link>
+
+                  <button
+                    type="button"
+                    disabled={busyUserId === person.userId}
+                    onClick={() => void handleFollowPerson(person.userId)}
+                    className="mt-2.5 w-full rounded-full bg-[#06b6d4] px-3 py-1.5 text-xs font-black text-[#050914] hover:bg-[#67e8f9] disabled:opacity-50"
+                  >
+                    {person.followsYouBack ? "Follow Back" : "Follow"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {statusMessage && (
           <div className="rounded-2xl border border-rose-500/30 bg-[#0b1628] p-4 text-xs text-rose-300">
@@ -277,7 +418,7 @@ export default function ConnectionsPage() {
           </div>
         ) : activeItems.length === 0 ? (
           <div className="rounded-2xl border border-slate-700 bg-[#0b1628] p-6 text-center text-xs text-[#94a3b8]">
-            No members in this tab yet.
+            No users in this tab yet.
           </div>
         ) : (
           <section className="space-y-3">
@@ -304,39 +445,38 @@ export default function ConnectionsPage() {
                         @{person.username}
                       </p>
                     )}
-                    {person.status === "pending" && (
-                      <p className="text-[11px] text-[#94a3b8]">
-                        Pending approval
-                      </p>
+                    {activeTab === "friends" && (
+                      <p className="text-[11px] text-[#67e8f9]">Friends</p>
                     )}
                   </div>
                 </Link>
 
                 <div className="flex items-center gap-2">
-                  {activeTab === "requests" && (
+                  {activeTab === "find_people" ? (
                     <button
                       type="button"
-                      onClick={() => void handleAcceptRequest(person.userId)}
-                      className="rounded-full bg-[#06b6d4] px-3.5 py-1.5 text-xs font-black text-[#050914] hover:bg-[#67e8f9]"
+                      disabled={busyUserId === person.userId}
+                      onClick={() => void handleFollowPerson(person.userId)}
+                      className="rounded-full bg-[#06b6d4] px-3.5 py-1.5 text-xs font-black text-[#050914] hover:bg-[#67e8f9] disabled:opacity-50"
                     >
-                      Accept
+                      {person.followsYouBack ? "Follow Back" : "Follow"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingRemoval({
+                          targetUserId: person.userId,
+                          label: person.displayName,
+                          direction:
+                            activeTab === "followers" ? "incoming" : "outgoing",
+                        })
+                      }
+                      className="rounded-full border border-slate-700 bg-[#050914] px-3.5 py-1.5 text-xs font-bold text-slate-200 hover:border-rose-400 hover:text-rose-300"
+                    >
+                      {activeTab === "followers" ? "Remove" : "Unfollow"}
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPendingRemoval({
-                        targetUserId: person.userId,
-                        label: person.displayName,
-                        direction:
-                          activeTab === "following" ? "outgoing" : "incoming",
-                      })
-                    }
-                    className="rounded-full border border-slate-700 bg-[#050914] px-3.5 py-1.5 text-xs font-bold text-slate-200 hover:border-rose-400 hover:text-rose-300"
-                  >
-                    {activeTab === "following" ? "Unfollow" : "Remove"}
-                  </button>
                 </div>
               </article>
             ))}

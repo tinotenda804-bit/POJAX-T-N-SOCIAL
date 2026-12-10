@@ -242,7 +242,6 @@ function formatCompactAge(iso: string): string {
 
   const diffMs = Math.max(0, Date.now() - createdMs);
 
-  // Switch to the real posted date after 2 years
   if (diffMs >= TWO_YEARS_MS) {
     return createdAt.toLocaleDateString(undefined, {
       month: "short",
@@ -342,7 +341,6 @@ function applyShuffleRotation(
     (item) => Boolean(item.my_reaction) && item.user_id !== currentUserId
   );
 
-  // Suppress already-reacted reels unless inventory is low, with full fallback to all items
   const pool =
     unlikedItems.length >= LOW_INVENTORY_THRESHOLD
       ? unlikedItems
@@ -463,7 +461,6 @@ export default function ReelsPage() {
   const [notice, setNotice] = useState("");
   const [activeReel, setActiveReel] = useState("");
   const [playing, setPlaying] = useState(true);
-  // Always starts OFF and resets when leaving or navigating away
   const [autoScroll, setAutoScroll] = useState(false);
 
   const [muted, setMuted] = useState(false);
@@ -978,16 +975,21 @@ export default function ReelsPage() {
           : Promise.resolve({ data: [] }),
       ]);
 
+      // Deduplicated follow lookup across member_follows and user_follows
       const followingSet = new Set<string>([
-        ...(memberFollowsResult.data ?? []).map((f) => f.followed_id),
-        ...(userFollowsResult.data ?? []).map((f) => f.following_id),
+        ...(memberFollowsResult.data ?? []).map((f) =>
+          String(f.followed_id || "").trim()
+        ),
+        ...(userFollowsResult.data ?? []).map((f) =>
+          String(f.following_id || "").trim()
+        ),
       ]);
 
       try {
-        const localFollows: string[] = JSON.parse(
-          localStorage.getItem(`pojax_following_${memberId}`) || "[]"
+        localStorage.setItem(
+          `pojax_following_${memberId}`,
+          JSON.stringify(Array.from(followingSet).filter(Boolean))
         );
-        localFollows.forEach((id) => followingSet.add(id));
       } catch {
         // Ignore storage errors
       }
@@ -1064,7 +1066,6 @@ export default function ReelsPage() {
     [supabase, fetchCreatorProfilesMap, resolveMediaUrl]
   );
 
-  // Preserves the active sessionSeed rotation & author spacing across Realtime updates
   const rotatedReels = useMemo(
     () => applyShuffleRotation(reels, sessionSeed, userId),
     [reels, sessionSeed, userId]
@@ -1104,8 +1105,66 @@ export default function ReelsPage() {
   useEffect(() => {
     if (!userId) return;
 
+    const refreshFollowingState = async () => {
+      const [{ data: mfRows }, { data: ufRows }] = await Promise.all([
+        supabase
+          .from("member_follows")
+          .select("followed_id")
+          .eq("follower_id", userId),
+        supabase
+          .from("user_follows")
+          .select("following_id")
+          .eq("follower_id", userId),
+      ]);
+
+      const nextSet = new Set<string>([
+        ...(mfRows ?? []).map((r) => String(r.followed_id || "").trim()),
+        ...(ufRows ?? []).map((r) => String(r.following_id || "").trim()),
+      ]);
+
+      try {
+        localStorage.setItem(
+          `pojax_following_${userId}`,
+          JSON.stringify(Array.from(nextSet).filter(Boolean))
+        );
+      } catch {
+        // Ignore storage errors
+      }
+
+      setReels((prev) =>
+        prev.map((item) => ({
+          ...item,
+          following: nextSet.has(item.user_id),
+        }))
+      );
+    };
+
     const channel = supabase
       .channel(`pojax-reels-realtime-${userId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "member_follows",
+          filter: `follower_id=eq.${userId}`,
+        },
+        () => {
+          void refreshFollowingState();
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "user_follows",
+          filter: `follower_id=eq.${userId}`,
+        },
+        () => {
+          void refreshFollowingState();
+        }
+      )
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "reels" },
@@ -1138,15 +1197,20 @@ export default function ReelsPage() {
             username: creatorInfo?.username,
           });
 
-          let isFollowing = false;
-          try {
-            const localFollows: string[] = JSON.parse(
-              localStorage.getItem(`pojax_following_${userId}`) || "[]"
-            );
-            isFollowing = localFollows.includes(row.user_id);
-          } catch {
-            isFollowing = false;
-          }
+          const [{ data: mfFollow }, { data: ufFollow }] = await Promise.all([
+            supabase
+              .from("member_follows")
+              .select("followed_id")
+              .eq("follower_id", userId)
+              .eq("followed_id", row.user_id)
+              .maybeSingle(),
+            supabase
+              .from("user_follows")
+              .select("following_id")
+              .eq("follower_id", userId)
+              .eq("following_id", row.user_id)
+              .maybeSingle(),
+          ]);
 
           const incomingReel: Reel = {
             id: row.id,
@@ -1166,7 +1230,7 @@ export default function ReelsPage() {
             reaction_count: 0,
             comment_count: 0,
             my_reaction: null,
-            following: isFollowing,
+            following: Boolean(mfFollow || ufFollow),
             saved: false,
           };
 
@@ -1309,7 +1373,6 @@ export default function ReelsPage() {
       if (currentIdx < visibleReels.length - 1) {
         scrollAndPlayReelAtIndex(currentIdx + 1);
       } else {
-        // Loop back to the first reel when auto scroll is on
         scrollAndPlayReelAtIndex(0);
       }
     },
@@ -1647,7 +1710,11 @@ export default function ReelsPage() {
     if (nextFollowing) {
       await Promise.all([
         supabase.from("member_follows").upsert(
-          { follower_id: userId, followed_id: reel.user_id },
+          {
+            follower_id: userId,
+            followed_id: reel.user_id,
+            status: "accepted",
+          },
           { onConflict: "follower_id,followed_id" }
         ),
         supabase.from("user_follows").upsert(

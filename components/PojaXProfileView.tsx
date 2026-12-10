@@ -5,6 +5,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase";
 import PojaXPhotoEditorModal from "@/components/PojaXPhotoEditorModal";
+import PojaXAvatarLink, {
+  clearPojaXAvatarCache,
+} from "@/components/PojaXAvatarLink";
 
 type ProfileTab = "posts" | "photos" | "reels" | "likes" | "about";
 type OnlineVisibility = "everyone" | "followers" | "only_me";
@@ -13,6 +16,8 @@ type ProfilePhotoItem = {
   id: string;
   userId: string;
   imageUrl: string;
+  avatarCropUrl: string | null;
+  storagePath: string | null;
   caption: string;
   privacyMode: OnlineVisibility;
   isCurrentAvatar: boolean;
@@ -40,6 +45,7 @@ type TimelineItem = {
   mediaUrl: string | null;
   mediaType: "text" | "photo" | "video" | "reel";
   postContext: string;
+  privacyMode: OnlineVisibility;
   viewsCount: number;
 };
 
@@ -172,6 +178,7 @@ export default function PojaXProfileView({
   const [loading, setLoading] = useState(true);
   const [followBusy, setFollowBusy] = useState(false);
   const [togglingAward, setTogglingAward] = useState(false);
+  const [deletingPhotoId, setDeletingPhotoId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
 
   // Menus and modals
@@ -218,6 +225,26 @@ export default function PojaXProfileView({
     viewerId && profile && viewerId === profile.id
   );
   const isOwnerMode = isActualOwner && !previewAsPublic;
+
+  const canViewAccountContent = useMemo(() => {
+    if (!profile) return false;
+    if (isOwnerMode) return true;
+    if (!profile.isPrivateAccount) return true;
+    return Boolean(viewerId && isFollowing);
+  }, [profile, isOwnerMode, viewerId, isFollowing]);
+
+  const canOpenFullPhoto = useCallback(
+    (photo: ProfilePhotoItem | null): boolean => {
+      if (!photo) return false;
+      if (isOwnerMode) return true;
+      if (photo.privacyMode === "only_me") return false;
+      if (photo.privacyMode === "followers") {
+        return Boolean(viewerId && isFollowing);
+      }
+      return canViewAccountContent;
+    },
+    [isOwnerMode, viewerId, isFollowing, canViewAccountContent]
+  );
 
   const loadCommentsForPhoto = useCallback(
     async (photoId: string) => {
@@ -328,8 +355,10 @@ export default function PojaXProfileView({
         privRes,
         badgeRes,
         claimsRes,
-        followersRes,
-        followingRes,
+        memberFollowersRes,
+        memberFollowingRes,
+        userFollowersRes,
+        userFollowingRes,
         photosRes,
         postsRes,
         likedPostIdsRes,
@@ -351,12 +380,20 @@ export default function PojaXProfileView({
           .select("id")
           .eq("user_id", targetUid),
         supabase
+          .from("member_follows")
+          .select("follower_id,status")
+          .eq("followed_id", targetUid),
+        supabase
+          .from("member_follows")
+          .select("followed_id,status")
+          .eq("follower_id", targetUid),
+        supabase
           .from("user_follows")
-          .select("follower_id", { count: "exact" })
+          .select("follower_id")
           .eq("following_id", targetUid),
         supabase
           .from("user_follows")
-          .select("following_id", { count: "exact" })
+          .select("following_id")
           .eq("follower_id", targetUid),
         supabase
           .from("profile_photos")
@@ -409,18 +446,39 @@ export default function PojaXProfileView({
         .replace(/^@/, "")
         .replace(/^\.+|\.+$/g, "");
 
-      const followerRows = followersRes.data ?? [];
-      const followingRows = followingRes.data ?? [];
+      // Deduplicate follower and following IDs across member_follows & user_follows
+      const followerIds = Array.from(
+        new Set([
+          ...(memberFollowersRes.data ?? [])
+            .filter(
+              (r) =>
+                String(r.status || "accepted") !== "declined" &&
+                String(r.status || "accepted") !== "blocked"
+            )
+            .map((r) => String(r.follower_id || "").trim()),
+          ...(userFollowersRes.data ?? []).map((r) =>
+            String(r.follower_id || "").trim()
+          ),
+        ])
+      ).filter((id) => id && id !== targetUid);
 
-      setIsFollowing(
-        Boolean(
-          currentUid &&
-            followerRows.some((r) => String(r.follower_id) === currentUid)
-        )
-      );
+      const followingIds = Array.from(
+        new Set([
+          ...(memberFollowingRes.data ?? [])
+            .filter(
+              (r) =>
+                String(r.status || "accepted") !== "declined" &&
+                String(r.status || "accepted") !== "blocked"
+            )
+            .map((r) => String(r.followed_id || "").trim()),
+          ...(userFollowingRes.data ?? []).map((r) =>
+            String(r.following_id || "").trim()
+          ),
+        ])
+      ).filter((id) => id && id !== targetUid);
 
-      const followerIds = followerRows.map((r) => String(r.follower_id));
-      const followingIds = followingRows.map((r) => String(r.following_id));
+      setIsFollowing(Boolean(currentUid && followerIds.includes(currentUid)));
+
       const allRelatedIds = Array.from(
         new Set([...followerIds, ...followingIds])
       );
@@ -513,8 +571,8 @@ export default function PojaXProfileView({
         isOnline: isOnlineNow,
         onlineVisibility: onlineVis,
         isPrivateAccount: isPrivateAcc,
-        followersCount: followersRes.count ?? followerRows.length,
-        followingCount: followingRes.count ?? followingRows.length,
+        followersCount: followerIds.length,
+        followingCount: followingIds.length,
       });
 
       setDraftUsername(rawHandle);
@@ -568,6 +626,8 @@ export default function PojaXProfileView({
             id: pid,
             userId: String(p.user_id),
             imageUrl: String(p.image_url),
+            avatarCropUrl: (p.avatar_crop_url as string | null) ?? null,
+            storagePath: (p.storage_path as string | null) ?? null,
             caption: String(p.caption || ""),
             privacyMode:
               (String(p.privacy_mode || "everyone") as OnlineVisibility) ||
@@ -601,6 +661,9 @@ export default function PojaXProfileView({
           mediaUrl,
           mediaType: inferredType,
           postContext: String(row.post_context || "standard"),
+          privacyMode:
+            (String(row.privacy_mode || "everyone") as OnlineVisibility) ||
+            "everyone",
           viewsCount: Number(row.views_count ?? 0),
         };
       };
@@ -640,19 +703,36 @@ export default function PojaXProfileView({
     setFollowBusy(true);
     try {
       if (isFollowing) {
-        await supabase
-          .from("user_follows")
-          .delete()
-          .eq("follower_id", viewerId)
-          .eq("following_id", profile.id);
+        await Promise.all([
+          supabase
+            .from("member_follows")
+            .delete()
+            .eq("follower_id", viewerId)
+            .eq("followed_id", profile.id),
+          supabase
+            .from("user_follows")
+            .delete()
+            .eq("follower_id", viewerId)
+            .eq("following_id", profile.id),
+        ]);
       } else {
-        await supabase.from("user_follows").upsert(
-          {
-            follower_id: viewerId,
-            following_id: profile.id,
-          },
-          { onConflict: "follower_id,following_id", ignoreDuplicates: true }
-        );
+        await Promise.all([
+          supabase.from("member_follows").upsert(
+            {
+              follower_id: viewerId,
+              followed_id: profile.id,
+              status: "accepted",
+            },
+            { onConflict: "follower_id,followed_id" }
+          ),
+          supabase.from("user_follows").upsert(
+            {
+              follower_id: viewerId,
+              following_id: profile.id,
+            },
+            { onConflict: "follower_id,following_id", ignoreDuplicates: true }
+          ),
+        ]);
       }
       await loadProfile();
     } finally {
@@ -728,7 +808,8 @@ export default function PojaXProfileView({
   }
 
   async function handleConfirmEditedPhoto(payload: {
-    blob: Blob;
+    fullBlob: Blob;
+    avatarBlob: Blob | null;
     fileName: string;
     caption: string;
     privacy: "everyone" | "followers" | "only_me";
@@ -739,12 +820,12 @@ export default function PojaXProfileView({
     setNotice("");
 
     try {
-      const folderPrefix = editorMode === "avatar" ? "avatar" : "post";
-      const filePath = `${profile.id}/${folderPrefix}-${crypto.randomUUID()}.jpg`;
+      const folderPrefix = editorMode === "avatar" ? "avatar-full" : "post";
+      const fullPath = `${profile.id}/${folderPrefix}-${crypto.randomUUID()}.jpg`;
 
       const { error: uploadErr } = await supabase.storage
         .from("avatars")
-        .upload(filePath, payload.blob, {
+        .upload(fullPath, payload.fullBlob, {
           contentType: "image/jpeg",
           upsert: false,
         });
@@ -758,17 +839,37 @@ export default function PojaXProfileView({
         return;
       }
 
-      const { data: pubData } = supabase.storage
+      const { data: fullPub } = supabase.storage
         .from("avatars")
-        .getPublicUrl(filePath);
-      const publicUrl = pubData?.publicUrl;
+        .getPublicUrl(fullPath);
+      const fullPhotoUrl = fullPub?.publicUrl;
 
-      if (!publicUrl) {
+      if (!fullPhotoUrl) {
         setNotice("Could not resolve uploaded photo URL.");
         return;
       }
 
       if (editorMode === "avatar") {
+        let circularAvatarUrl = fullPhotoUrl;
+
+        if (payload.avatarBlob) {
+          const cropPath = `${profile.id}/avatar-circle-${crypto.randomUUID()}.jpg`;
+          const { error: cropUploadErr } = await supabase.storage
+            .from("avatars")
+            .upload(cropPath, payload.avatarBlob, {
+              contentType: "image/jpeg",
+              upsert: false,
+            });
+          if (!cropUploadErr) {
+            const { data: cropPub } = supabase.storage
+              .from("avatars")
+              .getPublicUrl(cropPath);
+            if (cropPub?.publicUrl) {
+              circularAvatarUrl = cropPub.publicUrl;
+            }
+          }
+        }
+
         await supabase
           .from("profile_photos")
           .update({ is_current_avatar: false })
@@ -776,8 +877,9 @@ export default function PojaXProfileView({
 
         await supabase.from("profile_photos").insert({
           user_id: profile.id,
-          image_url: publicUrl,
-          storage_path: filePath,
+          image_url: fullPhotoUrl,
+          avatar_crop_url: circularAvatarUrl,
+          storage_path: fullPath,
           caption: payload.caption,
           privacy_mode: payload.privacy,
           is_current_avatar: true,
@@ -785,45 +887,117 @@ export default function PojaXProfileView({
 
         await supabase
           .from("profiles")
-          .update({ avatar_url: publicUrl })
+          .update({ avatar_url: circularAvatarUrl })
           .eq("id", profile.id);
 
         await supabase
           .from("member_public_profiles")
-          .update({ avatar_url: publicUrl })
+          .update({ avatar_url: circularAvatarUrl })
           .eq("user_id", profile.id);
 
         await supabase.from("posts").insert({
           user_id: profile.id,
           caption: payload.caption,
           content: payload.caption,
-          media_url: publicUrl,
+          media_url: fullPhotoUrl,
           media_type: "photo",
           post_context: "profile_picture",
           privacy_mode: payload.privacy,
         });
 
+        clearPojaXAvatarCache(profile.id);
         setNotice(
-          "Profile picture updated across PojaX T-N and shared to your feed."
+          "Profile picture updated everywhere on PojaX T-N and posted in full to your feed."
         );
       } else {
         await supabase.from("posts").insert({
           user_id: profile.id,
           caption: payload.caption,
           content: payload.caption,
-          media_url: publicUrl,
+          media_url: fullPhotoUrl,
           media_type: "photo",
           post_context: "standard",
           privacy_mode: payload.privacy,
         });
 
-        setNotice("Photo posted to your timeline and Home feed.");
+        setNotice("Photo posted in full to your timeline and Home feed.");
       }
 
       setEditorMode(null);
       await loadProfile();
     } finally {
       setSubmittingPhoto(false);
+    }
+  }
+
+  async function handleDeleteProfilePhoto(photoToDelete: ProfilePhotoItem | null) {
+    if (!isOwnerMode || !profile || !photoToDelete || deletingPhotoId) {
+      setNotice("No profile photo to delete.");
+      return;
+    }
+
+    setDeletingPhotoId(photoToDelete.id);
+    setNotice("");
+
+    try {
+      if (photoToDelete.storagePath) {
+        await supabase.storage
+          .from("avatars")
+          .remove([photoToDelete.storagePath]);
+      }
+
+      const { error: delErr } = await supabase
+        .from("profile_photos")
+        .delete()
+        .eq("id", photoToDelete.id)
+        .eq("user_id", profile.id);
+
+      if (delErr) {
+        setNotice(delErr.message);
+        return;
+      }
+
+      await supabase
+        .from("posts")
+        .delete()
+        .eq("user_id", profile.id)
+        .eq("post_context", "profile_picture")
+        .eq("media_url", photoToDelete.imageUrl);
+
+      if (photoToDelete.isCurrentAvatar) {
+        const remaining = photos.filter((p) => p.id !== photoToDelete.id);
+        const fallbackPhoto = remaining[0] ?? null;
+
+        if (fallbackPhoto) {
+          await supabase
+            .from("profile_photos")
+            .update({ is_current_avatar: true })
+            .eq("id", fallbackPhoto.id);
+        }
+
+        const nextAvatarUrl = fallbackPhoto
+          ? fallbackPhoto.avatarCropUrl || fallbackPhoto.imageUrl
+          : null;
+
+        await supabase
+          .from("profiles")
+          .update({ avatar_url: nextAvatarUrl })
+          .eq("id", profile.id);
+
+        await supabase
+          .from("member_public_profiles")
+          .update({ avatar_url: nextAvatarUrl })
+          .eq("user_id", profile.id);
+      }
+
+      clearPojaXAvatarCache(profile.id);
+      if (activePhotoId === photoToDelete.id) {
+        setActivePhotoId(null);
+      }
+      setNotice("Profile photo deleted.");
+      await loadProfile();
+    } finally {
+      setDeletingPhotoId(null);
     }
   }
 
@@ -846,6 +1020,10 @@ export default function PojaXProfileView({
   }
 
   function openPhotoModal(photo: ProfilePhotoItem) {
+    if (!canOpenFullPhoto(photo)) {
+      setNotice("This profile photo is locked by privacy settings (Only me).");
+      return;
+    }
     setActivePhotoId(photo.id);
     setNewCommentText("");
     void loadCommentsForPhoto(photo.id);
@@ -930,8 +1108,37 @@ export default function PojaXProfileView({
     }
   }
 
+  const currentAvatarPhoto =
+    photos.find((p) => p.isCurrentAvatar) ?? photos[0] ?? null;
+
+  const visiblePhotos = useMemo(
+    () =>
+      photos.filter((p) => {
+        if (isOwnerMode) return true;
+        if (p.privacyMode === "only_me") return false;
+        if (p.privacyMode === "followers") {
+          return Boolean(viewerId && isFollowing);
+        }
+        return canViewAccountContent;
+      }),
+    [photos, isOwnerMode, viewerId, isFollowing, canViewAccountContent]
+  );
+
+  const visiblePosts = useMemo(
+    () =>
+      posts.filter((item) => {
+        if (isOwnerMode) return true;
+        if (item.privacyMode === "only_me") return false;
+        if (item.privacyMode === "followers") {
+          return Boolean(viewerId && isFollowing);
+        }
+        return canViewAccountContent;
+      }),
+    [posts, isOwnerMode, viewerId, isFollowing, canViewAccountContent]
+  );
+
   const allPhotoItems = useMemo(() => {
-    const uploadedProfilePics = photos.map((p) => ({
+    const uploadedProfilePics = visiblePhotos.map((p) => ({
       id: `avatar-${p.id}`,
       imageUrl: p.imageUrl,
       title: p.caption || "Profile picture",
@@ -939,7 +1146,7 @@ export default function PojaXProfileView({
       rawPhoto: p,
     }));
 
-    const postPhotos = posts
+    const postPhotos = visiblePosts
       .filter(
         (p) =>
           p.mediaType === "photo" &&
@@ -955,23 +1162,20 @@ export default function PojaXProfileView({
       }));
 
     return [...uploadedProfilePics, ...postPhotos];
-  }, [photos, posts]);
+  }, [visiblePhotos, visiblePosts]);
 
   const reelItems = useMemo(
     () =>
-      posts.filter(
+      visiblePosts.filter(
         (p) => (p.mediaType === "video" || p.mediaType === "reel") && p.mediaUrl
       ),
-    [posts]
+    [visiblePosts]
   );
 
   const activePhoto = useMemo(
     () => photos.find((p) => p.id === activePhotoId) ?? null,
     [photos, activePhotoId]
   );
-
-  const currentAvatarPhoto =
-    photos.find((p) => p.isCurrentAvatar) ?? photos[0] ?? null;
 
   if (loading) {
     return (
@@ -989,14 +1193,14 @@ export default function PojaXProfileView({
     return (
       <div className="flex min-h-screen w-full items-center justify-center bg-[#0b1324] px-4 text-white">
         <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center">
-          <h1 className="text-lg font-semibold text-white">PojaX T-N</h1>
+          <h1 className="text-lg font-medium text-white">PojaX T-N</h1>
           <p className="mt-2 text-xs text-slate-300">
-            Sign in to view your profile on PojaX T-N.
+            Sign in or check the profile link to view this account on PojaX T-N.
           </p>
           <button
             type="button"
             onClick={() => router.push("/login")}
-            className="mt-4 w-full rounded-xl bg-sky-400 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-300"
+            className="mt-4 w-full rounded-xl bg-sky-400 py-2.5 text-xs font-medium text-slate-950 hover:bg-sky-300"
           >
             Sign In
           </button>
@@ -1014,7 +1218,6 @@ export default function PojaXProfileView({
 
   return (
     <div className="min-h-screen w-full bg-[#0b1324] pb-16 text-white">
-      {/* Full-width Top Bar */}
       <header className="sticky top-0 z-20 w-full border-b border-slate-800 bg-[#0b1324]/95 backdrop-blur">
         <div className="mx-auto flex w-full max-w-4xl items-center justify-between px-4 py-3 sm:px-6">
           <button
@@ -1026,7 +1229,7 @@ export default function PojaXProfileView({
             &lt;
           </button>
 
-          <h1 className="text-xl font-semibold tracking-tight text-white">
+          <h1 className="text-xl font-medium tracking-tight text-white">
             PojaX T-N
           </h1>
 
@@ -1041,7 +1244,7 @@ export default function PojaXProfileView({
             </button>
 
             {showCornerMenu && (
-              <div className="absolute right-0 mt-1 w-60 rounded-2xl border border-slate-700 bg-[#0f172a] py-1.5 text-xs text-slate-100 shadow-2xl">
+              <div className="absolute right-0 mt-1 w-64 rounded-2xl border border-slate-700 bg-[#0f172a] py-1.5 text-xs text-slate-100 shadow-2xl">
                 {isActualOwner && (
                   <>
                     <button
@@ -1065,6 +1268,19 @@ export default function PojaXProfileView({
                     >
                       Edit About &amp; privacy settings
                     </button>
+                    {currentAvatarPhoto && (
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingPhotoId)}
+                        onClick={() => {
+                          setShowCornerMenu(false);
+                          void handleDeleteProfilePhoto(currentAvatarPhoto);
+                        }}
+                        className="block w-full px-4 py-2.5 text-left text-rose-300 hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        Delete current profile photo
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -1100,7 +1316,7 @@ export default function PojaXProfileView({
       </header>
 
       {previewAsPublic && (
-        <div className="w-full bg-sky-400 text-xs font-medium text-slate-950">
+        <div className="w-full bg-sky-400 text-xs text-slate-950">
           <div className="mx-auto flex w-full max-w-4xl items-center justify-between px-4 py-2 sm:px-6">
             <span>Viewing your profile as visitors see it</span>
             <button
@@ -1114,12 +1330,9 @@ export default function PojaXProfileView({
         </div>
       )}
 
-      {/* Responsive Main Container */}
       <main className="mx-auto w-full max-w-4xl">
-        {/* Profile Header */}
         <section className="px-4 pt-5 sm:px-6">
           <div className="flex items-start gap-4 sm:gap-5">
-            {/* Profile Circle */}
             <div className="relative shrink-0">
               <button
                 type="button"
@@ -1154,7 +1367,7 @@ export default function PojaXProfileView({
 
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                <h2 className="truncate text-lg font-semibold text-white sm:text-xl">
+                <h2 className="truncate text-lg font-medium text-white sm:text-xl">
                   {profile.fullName}
                 </h2>
 
@@ -1169,7 +1382,7 @@ export default function PojaXProfileView({
 
                 {profile.followersAwardActive &&
                   profile.followersAwardMilestone && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-200">
                       <span>★</span>
                       <span>{profile.followersAwardMilestone}</span>
                     </span>
@@ -1182,23 +1395,35 @@ export default function PojaXProfileView({
                 {renderTextWithMentions(profile.bio)}
               </p>
 
-              {profile.pojaredActive && (
-                <p className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-red-400">
-                  <span>✪</span>
-                  <span>PojaRed Badge • Verified</span>
-                </p>
-              )}
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                {profile.pojaredActive && (
+                  <span className="inline-flex items-center gap-1 text-xs text-red-400">
+                    <span>✪</span>
+                    <span>PojaRed Badge • Verified</span>
+                  </span>
+                )}
+                {profile.isPrivateAccount && (
+                  <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300">
+                    Private Account
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Linked Followers & Following Row */}
           <div className="mt-4 flex items-center gap-3 text-sm text-slate-300">
             <button
               type="button"
-              onClick={() => setFollowModalMode("followers")}
+              onClick={() => {
+                if (!canViewAccountContent) {
+                  setNotice("Follow this private account to see their followers.");
+                  return;
+                }
+                setFollowModalMode("followers");
+              }}
               className="hover:text-white hover:underline"
             >
-              <span className="font-semibold text-white">
+              <span className="font-medium text-white">
                 {formatCompactCount(profile.followersCount)}
               </span>{" "}
               Followers
@@ -1206,24 +1431,29 @@ export default function PojaXProfileView({
             <span className="text-slate-600">•</span>
             <button
               type="button"
-              onClick={() => setFollowModalMode("following")}
+              onClick={() => {
+                if (!canViewAccountContent) {
+                  setNotice("Follow this private account to see who they follow.");
+                  return;
+                }
+                setFollowModalMode("following");
+              }}
               className="hover:text-white hover:underline"
             >
-              <span className="font-semibold text-white">
+              <span className="font-medium text-white">
                 {formatCompactCount(profile.followingCount)}
               </span>{" "}
               Following
             </button>
           </div>
 
-          {/* Action Buttons */}
           <div className="mt-4 grid grid-cols-2 gap-3 sm:max-w-md">
             {isOwnerMode ? (
               <>
                 <button
                   type="button"
                   onClick={() => setEditorMode("post")}
-                  className="rounded-xl bg-sky-400 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-300"
+                  className="rounded-xl bg-sky-400 py-2.5 text-sm font-medium text-slate-950 hover:bg-sky-300"
                 >
                   Create Post
                 </button>
@@ -1233,7 +1463,7 @@ export default function PojaXProfileView({
                     setActiveTab("about");
                     setEditingAbout(true);
                   }}
-                  className="rounded-xl border border-slate-700 bg-[#0f172a] py-2.5 text-sm font-medium text-white hover:bg-slate-800"
+                  className="rounded-xl border border-slate-700 bg-[#0f172a] py-2.5 text-sm text-white hover:bg-slate-800"
                 >
                   Edit Profile
                 </button>
@@ -1244,7 +1474,7 @@ export default function PojaXProfileView({
                   type="button"
                   disabled={followBusy || isActualOwner}
                   onClick={() => void handleToggleFollow()}
-                  className={`rounded-xl py-2.5 text-sm font-semibold transition ${
+                  className={`rounded-xl py-2.5 text-sm font-medium transition ${
                     isFollowing
                       ? "border border-slate-700 bg-slate-800 text-white"
                       : "bg-sky-400 text-slate-950 hover:bg-sky-300 disabled:opacity-50"
@@ -1263,7 +1493,7 @@ export default function PojaXProfileView({
                       `/messages?user=${encodeURIComponent(profile.id)}`
                     )
                   }
-                  className="rounded-xl border border-slate-700 bg-[#0f172a] py-2.5 text-sm font-medium text-white hover:bg-slate-800"
+                  className="rounded-xl border border-slate-700 bg-[#0f172a] py-2.5 text-sm text-white hover:bg-slate-800"
                 >
                   Message
                 </button>
@@ -1278,437 +1508,449 @@ export default function PojaXProfileView({
           )}
         </section>
 
-        {/* Tabs: Posts | Photos | Reels | Likes | About */}
-        <nav
-          aria-label="Profile sections"
-          className="mt-5 grid grid-cols-5 border-b border-slate-800 text-xs font-medium sm:text-sm"
-        >
-          {(
-            [
-              { id: "posts", label: "Posts" },
-              { id: "photos", label: "Photos" },
-              { id: "reels", label: "Reels" },
-              { id: "likes", label: "Likes" },
-              { id: "about", label: "About" },
-            ] as { id: ProfileTab; label: string }[]
-          ).map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`border-b-2 py-3 text-center transition ${
-                  active
-                    ? "border-sky-400 text-white"
-                    : "border-transparent text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* TAB 1: POSTS */}
-        {activeTab === "posts" && (
-          <div className="space-y-4 p-4 sm:px-6">
-            {posts.length === 0 ? (
-              <div className="rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
-                No posts shared yet.
-              </div>
-            ) : (
-              posts.map((item) => {
-                const age = formatShortAge(item.createdAt);
-                const isProfilePicPost = item.postContext === "profile_picture";
+        {!canViewAccountContent ? (
+          <div className="m-4 rounded-2xl border border-slate-800 bg-[#0f172a] p-8 text-center sm:mx-6">
+            <p className="text-sm font-medium text-white">
+              This account is private
+            </p>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Follow {profile.fullName} to view their posts, full photos, reels,
+              and About details.
+            </p>
+          </div>
+        ) : (
+          <>
+            <nav
+              aria-label="Profile sections"
+              className="mt-5 grid grid-cols-5 border-b border-slate-800 text-xs sm:text-sm"
+            >
+              {(
+                [
+                  { id: "posts", label: "Posts" },
+                  { id: "photos", label: "Photos" },
+                  { id: "reels", label: "Reels" },
+                  { id: "likes", label: "Likes" },
+                  { id: "about", label: "About" },
+                ] as { id: ProfileTab; label: string }[]
+              ).map((tab) => {
+                const active = activeTab === tab.id;
                 return (
-                  <article
-                    key={item.id}
-                    className="overflow-hidden rounded-2xl border border-slate-800 bg-[#0f172a] p-4"
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`border-b-2 py-3 text-center transition ${
+                      active
+                        ? "border-sky-400 text-white"
+                        : "border-transparent text-slate-400 hover:text-slate-200"
+                    }`}
                   >
-                    <div className="mb-3 flex items-center gap-3">
-                      {profile.avatarUrl ? (
-                        <img
-                          src={profile.avatarUrl}
-                          alt={profile.fullName}
-                          className="h-10 w-10 rounded-full object-cover"
-                        />
-                      ) : (
-                        <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-800 text-xs font-medium text-white">
-                          {profile.fullName.charAt(0).toUpperCase()}
-                        </span>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-semibold text-white">
-                          {profile.fullName}
-                        </p>
-                        {isProfilePicPost ? (
-                          <p className="text-[11px] leading-tight text-slate-400">
-                            profile picture • {age}
-                          </p>
-                        ) : (
-                          <p className="text-[11px] leading-tight text-slate-400">
-                            @{profile.username} • {age}
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {activeTab === "posts" && (
+              <div className="space-y-4 p-4 sm:px-6">
+                {visiblePosts.length === 0 ? (
+                  <div className="rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
+                    No posts shared yet.
+                  </div>
+                ) : (
+                  visiblePosts.map((item) => {
+                    const age = formatShortAge(item.createdAt);
+                    const isProfilePicPost =
+                      item.postContext === "profile_picture";
+                    return (
+                      <article
+                        key={item.id}
+                        className="overflow-hidden rounded-2xl border border-slate-800 bg-[#0f172a] p-4"
+                      >
+                        <div className="mb-3 flex items-center gap-3">
+                          <PojaXAvatarLink
+                            userId={profile.id}
+                            name={profile.fullName}
+                            username={profile.username}
+                            avatarUrl={profile.avatarUrl}
+                            sizeClass="h-10 w-10"
+                            showName
+                            subLabel={
+                              isProfilePicPost
+                                ? `profile picture • ${age}`
+                                : `@${profile.username} • ${age}`
+                            }
+                          />
+                        </div>
+
+                        {item.titleOrCaption && (
+                          <p className="mb-3 text-xs leading-relaxed text-slate-200 sm:text-sm">
+                            {renderTextWithMentions(item.titleOrCaption)}
                           </p>
                         )}
+
+                        {item.mediaUrl &&
+                          (item.mediaType === "video" ||
+                          item.mediaType === "reel" ? (
+                            <div>
+                              <video
+                                src={item.mediaUrl}
+                                controls
+                                playsInline
+                                preload="metadata"
+                                className="max-h-[75vh] w-full rounded-xl bg-black object-contain"
+                              />
+                              <p className="mt-2 text-xs text-slate-400">
+                                ▶ {formatCompactCount(item.viewsCount)} views
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="overflow-hidden rounded-xl bg-black">
+                              <img
+                                src={item.mediaUrl}
+                                alt={item.titleOrCaption || "Post photo"}
+                                className="h-auto max-h-[82vh] w-full object-contain"
+                              />
+                            </div>
+                          ))}
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {activeTab === "photos" && (
+              <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 sm:px-6">
+                {allPhotoItems.length === 0 ? (
+                  <div className="col-span-full rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
+                    No photos uploaded yet.
+                  </div>
+                ) : (
+                  allPhotoItems.map((ph) => (
+                    <button
+                      key={ph.id}
+                      type="button"
+                      onClick={() => {
+                        if (ph.rawPhoto) openPhotoModal(ph.rawPhoto);
+                      }}
+                      className="flex flex-col text-left"
+                    >
+                      <div className="aspect-square w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+                        <img
+                          src={ph.imageUrl}
+                          alt={ph.title}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                      <p className="mt-1.5 truncate text-xs text-slate-300">
+                        {ph.title} • {formatShortAge(ph.createdAt)}
+                      </p>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {activeTab === "reels" && (
+              <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 sm:px-6">
+                {reelItems.length === 0 ? (
+                  <div className="col-span-full rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
+                    No videos or reels posted yet.
+                  </div>
+                ) : (
+                  reelItems.map((reel) => (
+                    <button
+                      key={reel.id}
+                      type="button"
+                      onClick={() => setActiveReel(reel)}
+                      className="flex flex-col text-left"
+                    >
+                      <div className="aspect-[3/4] w-full overflow-hidden rounded-xl border border-slate-800 bg-black">
+                        <video
+                          src={reel.mediaUrl as string}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+
+                      <div className="mt-1.5 flex items-center justify-between text-xs text-slate-400">
+                        <span>
+                          ▶ {formatCompactCount(reel.viewsCount)} views
+                        </span>
+                        <span>{formatShortAge(reel.createdAt)}</span>
+                      </div>
+                      <p className="truncate text-xs text-slate-200">
+                        {reel.titleOrCaption}
+                      </p>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {activeTab === "likes" && (
+              <div className="space-y-3 p-4 sm:px-6">
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#0f172a] px-4 py-2.5 text-xs text-slate-300">
+                  <span>Liked posts and videos</span>
+                  <span>{likedPosts.length} items</span>
+                </div>
+
+                {likedPosts.length === 0 ? (
+                  <div className="rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
+                    No liked posts or reels yet.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                    {likedPosts.map((item) => (
+                      <div key={item.id} className="flex flex-col">
+                        <div className="aspect-square w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+                          {item.mediaUrl ? (
+                            <img
+                              src={item.mediaUrl}
+                              alt={item.titleOrCaption}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full items-center justify-center p-2 text-center text-xs text-slate-200">
+                              <span className="line-clamp-4">
+                                {item.titleOrCaption}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                        <p className="mt-1.5 truncate text-xs text-slate-300">
+                          ♥ {item.titleOrCaption}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === "about" && (
+              <div className="space-y-4 p-4 sm:px-6">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-medium text-white">
+                    About {profile.fullName}
+                  </h3>
+                  {isOwnerMode && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingAbout((prev) => !prev)}
+                      className="rounded-xl border border-slate-700 bg-[#0f172a] px-3.5 py-1.5 text-xs text-sky-300 hover:bg-slate-800"
+                    >
+                      {editingAbout ? "Cancel" : "Edit Details"}
+                    </button>
+                  )}
+                </div>
+
+                {!editingAbout ? (
+                  <div className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-800 bg-[#0f172a] p-5 text-xs text-slate-300 sm:grid-cols-2 sm:text-sm">
+                    <div className="sm:col-span-2">
+                      <p className="text-xs text-slate-400">Bio</p>
+                      <p className="mt-1 text-white">
+                        {renderTextWithMentions(
+                          profile.bio || "No bio added yet."
+                        )}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Work</p>
+                      <p className="mt-1 text-white">
+                        {profile.workInfo || "Not specified"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Education</p>
+                      <p className="mt-1 text-white">
+                        {profile.educationInfo || "Not specified"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Current City</p>
+                      <p className="mt-1 text-white">
+                        {profile.currentCity || "Not specified"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Hometown</p>
+                      <p className="mt-1 text-white">
+                        {profile.hometown || "Not specified"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Website</p>
+                      <p className="mt-1 text-white">
+                        {profile.websiteUrl || "Not specified"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Relationship</p>
+                      <p className="mt-1 text-white">
+                        {profile.relationshipStatus || "Not specified"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-400">Joined PojaX T-N</p>
+                      <p className="mt-1 text-white">
+                        {new Date(profile.joinedAt).toLocaleDateString()}
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handleSaveAboutAndPrivacy}
+                    className="space-y-3 rounded-2xl border border-slate-800 bg-[#0f172a] p-5 text-xs sm:text-sm"
+                  >
+                    <div>
+                      <label className="block text-slate-300">Bio</label>
+                      <textarea
+                        rows={2}
+                        value={draftBio}
+                        onChange={(e) => setDraftBio(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 p-2.5 text-white"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-slate-300">Work</label>
+                        <input
+                          type="text"
+                          value={draftWork}
+                          onChange={(e) => setDraftWork(e.target.value)}
+                          placeholder="Where do you work?"
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-slate-300">
+                          Education
+                        </label>
+                        <input
+                          type="text"
+                          value={draftEducation}
+                          onChange={(e) => setDraftEducation(e.target.value)}
+                          placeholder="School, college, or university"
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                        />
                       </div>
                     </div>
 
-                    {item.titleOrCaption && (
-                      <p className="mb-3 text-xs leading-relaxed text-slate-200 sm:text-sm">
-                        {renderTextWithMentions(item.titleOrCaption)}
-                      </p>
-                    )}
-
-                    {item.mediaUrl &&
-                      (item.mediaType === "video" ||
-                      item.mediaType === "reel" ? (
-                        <div>
-                          <video
-                            src={item.mediaUrl}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            className="max-h-[75vh] w-full rounded-xl bg-black object-contain"
-                          />
-                          <p className="mt-2 text-xs text-slate-400">
-                            ▶ {formatCompactCount(item.viewsCount)} views
-                          </p>
-                        </div>
-                      ) : (
-                        <div className="overflow-hidden rounded-xl bg-black">
-                          <img
-                            src={item.mediaUrl}
-                            alt={item.titleOrCaption || "Post photo"}
-                            className="h-auto max-h-[80vh] w-full object-contain"
-                          />
-                        </div>
-                      ))}
-                  </article>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* TAB 2: PHOTOS */}
-        {activeTab === "photos" && (
-          <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 sm:px-6">
-            {allPhotoItems.length === 0 ? (
-              <div className="col-span-full rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
-                No photos uploaded yet.
-              </div>
-            ) : (
-              allPhotoItems.map((ph) => (
-                <button
-                  key={ph.id}
-                  type="button"
-                  onClick={() => {
-                    if (ph.rawPhoto) openPhotoModal(ph.rawPhoto);
-                  }}
-                  className="flex flex-col text-left"
-                >
-                  <div className="aspect-square w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
-                    <img
-                      src={ph.imageUrl}
-                      alt={ph.title}
-                      className="h-full w-full object-cover"
-                    />
-                  </div>
-                  <p className="mt-1.5 truncate text-xs text-slate-300">
-                    {ph.title} • {formatShortAge(ph.createdAt)}
-                  </p>
-                </button>
-              ))
-            )}
-          </div>
-        )}
-
-        {/* TAB 3: REELS */}
-        {activeTab === "reels" && (
-          <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 sm:px-6">
-            {reelItems.length === 0 ? (
-              <div className="col-span-full rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
-                No videos or reels posted yet.
-              </div>
-            ) : (
-              reelItems.map((reel) => (
-                <button
-                  key={reel.id}
-                  type="button"
-                  onClick={() => setActiveReel(reel)}
-                  className="flex flex-col text-left"
-                >
-                  <div className="aspect-[3/4] w-full overflow-hidden rounded-xl border border-slate-800 bg-black">
-                    <video
-                      src={reel.mediaUrl as string}
-                      muted
-                      playsInline
-                      preload="metadata"
-                      className="h-full w-full object-cover"
-                    />
-                  </div>
-
-                  <div className="mt-1.5 flex items-center justify-between text-xs text-slate-400">
-                    <span>▶ {formatCompactCount(reel.viewsCount)} views</span>
-                    <span>{formatShortAge(reel.createdAt)}</span>
-                  </div>
-                  <p className="truncate text-xs text-slate-200">
-                    {reel.titleOrCaption}
-                  </p>
-                </button>
-              ))
-            )}
-          </div>
-        )}
-
-        {/* TAB 4: LIKES */}
-        {activeTab === "likes" && (
-          <div className="space-y-3 p-4 sm:px-6">
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#0f172a] px-4 py-2.5 text-xs text-slate-300">
-              <span>Liked posts and videos</span>
-              <span>{likedPosts.length} items</span>
-            </div>
-
-            {likedPosts.length === 0 ? (
-              <div className="rounded-2xl border border-slate-800 bg-[#0f172a] p-6 text-center text-xs text-slate-400 sm:text-sm">
-                No liked posts or reels yet.
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                {likedPosts.map((item) => (
-                  <div key={item.id} className="flex flex-col">
-                    <div className="aspect-square w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
-                      {item.mediaUrl ? (
-                        <img
-                          src={item.mediaUrl}
-                          alt={item.titleOrCaption}
-                          className="h-full w-full object-cover"
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-slate-300">
+                          Current City
+                        </label>
+                        <input
+                          type="text"
+                          value={draftCity}
+                          onChange={(e) => setDraftCity(e.target.value)}
+                          placeholder="e.g. Lilongwe, Malawi"
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
                         />
-                      ) : (
-                        <div className="flex h-full items-center justify-center p-2 text-center text-xs text-slate-200">
-                          <span className="line-clamp-4">
-                            {item.titleOrCaption}
-                          </span>
-                        </div>
-                      )}
+                      </div>
+                      <div>
+                        <label className="block text-slate-300">Hometown</label>
+                        <input
+                          type="text"
+                          value={draftHometown}
+                          onChange={(e) => setDraftHometown(e.target.value)}
+                          placeholder="Hometown"
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                        />
+                      </div>
                     </div>
-                    <p className="mt-1.5 truncate text-xs text-slate-300">
-                      ♥ {item.titleOrCaption}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
 
-        {/* TAB 5: ABOUT */}
-        {activeTab === "about" && (
-          <div className="space-y-4 p-4 sm:px-6">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-white">
-                About {profile.fullName}
-              </h3>
-              {isOwnerMode && (
-                <button
-                  type="button"
-                  onClick={() => setEditingAbout((prev) => !prev)}
-                  className="rounded-xl border border-slate-700 bg-[#0f172a] px-3.5 py-1.5 text-xs text-sky-300 hover:bg-slate-800"
-                >
-                  {editingAbout ? "Cancel" : "Edit Details"}
-                </button>
-              )}
-            </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-slate-300">Website</label>
+                        <input
+                          type="text"
+                          value={draftWebsite}
+                          onChange={(e) => setDraftWebsite(e.target.value)}
+                          placeholder="https://..."
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-300">
+                          Relationship
+                        </label>
+                        <input
+                          type="text"
+                          value={draftRelationship}
+                          onChange={(e) =>
+                            setDraftRelationship(e.target.value)
+                          }
+                          placeholder="Single, Married..."
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                        />
+                      </div>
+                    </div>
 
-            {!editingAbout ? (
-              <div className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-800 bg-[#0f172a] p-5 text-xs text-slate-300 sm:grid-cols-2 sm:text-sm">
-                <div className="sm:col-span-2">
-                  <p className="text-xs text-slate-400">Bio</p>
-                  <p className="mt-1 text-white">
-                    {renderTextWithMentions(profile.bio || "No bio added yet.")}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Work</p>
-                  <p className="mt-1 text-white">
-                    {profile.workInfo || "Not specified"}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Education</p>
-                  <p className="mt-1 text-white">
-                    {profile.educationInfo || "Not specified"}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Current City</p>
-                  <p className="mt-1 text-white">
-                    {profile.currentCity || "Not specified"}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Hometown</p>
-                  <p className="mt-1 text-white">
-                    {profile.hometown || "Not specified"}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Website</p>
-                  <p className="mt-1 text-white">
-                    {profile.websiteUrl || "Not specified"}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Relationship</p>
-                  <p className="mt-1 text-white">
-                    {profile.relationshipStatus || "Not specified"}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-400">Joined PojaX T-N</p>
-                  <p className="mt-1 text-white">
-                    {new Date(profile.joinedAt).toLocaleDateString()}
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <form
-                onSubmit={handleSaveAboutAndPrivacy}
-                className="space-y-3 rounded-2xl border border-slate-800 bg-[#0f172a] p-5 text-xs sm:text-sm"
-              >
-                <div>
-                  <label className="block text-slate-300">Bio</label>
-                  <textarea
-                    rows={2}
-                    value={draftBio}
-                    onChange={(e) => setDraftBio(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 p-2.5 text-white"
-                  />
-                </div>
+                    <div className="space-y-2 border-t border-slate-800 pt-3">
+                      <label className="flex items-center justify-between text-slate-200">
+                        <span>Private Account</span>
+                        <input
+                          type="checkbox"
+                          checked={draftPrivateAccount}
+                          onChange={(e) =>
+                            setDraftPrivateAccount(e.target.checked)
+                          }
+                        />
+                      </label>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-slate-300">Work</label>
-                    <input
-                      type="text"
-                      value={draftWork}
-                      onChange={(e) => setDraftWork(e.target.value)}
-                      placeholder="Where do you work?"
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                    />
-                  </div>
+                      <label className="flex items-center justify-between text-slate-200">
+                        <span>Show Online Status</span>
+                        <input
+                          type="checkbox"
+                          checked={draftShowOnline}
+                          onChange={(e) => setDraftShowOnline(e.target.checked)}
+                        />
+                      </label>
 
-                  <div>
-                    <label className="block text-slate-300">Education</label>
-                    <input
-                      type="text"
-                      value={draftEducation}
-                      onChange={(e) => setDraftEducation(e.target.value)}
-                      placeholder="School, college, or university"
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                    />
-                  </div>
-                </div>
+                      <div>
+                        <label className="block text-slate-300">
+                          Online Status Visibility
+                        </label>
+                        <select
+                          value={draftOnlineVis}
+                          disabled={!draftShowOnline}
+                          onChange={(e) =>
+                            setDraftOnlineVis(
+                              e.target.value as OnlineVisibility
+                            )
+                          }
+                          className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                        >
+                          <option value="everyone">Everyone</option>
+                          <option value="followers">Followers</option>
+                          <option value="only_me">Only me</option>
+                        </select>
+                      </div>
+                    </div>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-slate-300">Current City</label>
-                    <input
-                      type="text"
-                      value={draftCity}
-                      onChange={(e) => setDraftCity(e.target.value)}
-                      placeholder="e.g. Lilongwe, Malawi"
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-300">Hometown</label>
-                    <input
-                      type="text"
-                      value={draftHometown}
-                      onChange={(e) => setDraftHometown(e.target.value)}
-                      placeholder="Hometown"
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-slate-300">Website</label>
-                    <input
-                      type="text"
-                      value={draftWebsite}
-                      onChange={(e) => setDraftWebsite(e.target.value)}
-                      placeholder="https://..."
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-300">Relationship</label>
-                    <input
-                      type="text"
-                      value={draftRelationship}
-                      onChange={(e) => setDraftRelationship(e.target.value)}
-                      placeholder="Single, Married..."
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-2 border-t border-slate-800 pt-3">
-                  <label className="flex items-center justify-between text-slate-200">
-                    <span>Private Account</span>
-                    <input
-                      type="checkbox"
-                      checked={draftPrivateAccount}
-                      onChange={(e) => setDraftPrivateAccount(e.target.checked)}
-                    />
-                  </label>
-
-                  <label className="flex items-center justify-between text-slate-200">
-                    <span>Show Online Status</span>
-                    <input
-                      type="checkbox"
-                      checked={draftShowOnline}
-                      onChange={(e) => setDraftShowOnline(e.target.checked)}
-                    />
-                  </label>
-
-                  <div>
-                    <label className="block text-slate-300">
-                      Online Status Visibility
-                    </label>
-                    <select
-                      value={draftOnlineVis}
-                      disabled={!draftShowOnline}
-                      onChange={(e) =>
-                        setDraftOnlineVis(e.target.value as OnlineVisibility)
-                      }
-                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                    <button
+                      type="submit"
+                      disabled={savingAbout}
+                      className="w-full rounded-xl bg-sky-400 py-2.5 text-xs font-medium text-slate-950 hover:bg-sky-300 disabled:opacity-50 sm:text-sm"
                     >
-                      <option value="everyone">Everyone</option>
-                      <option value="followers">Followers</option>
-                      <option value="only_me">Only me</option>
-                    </select>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={savingAbout}
-                  className="w-full rounded-xl bg-sky-400 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-50 sm:text-sm"
-                >
-                  {savingAbout ? "Saving..." : "Save About & Privacy"}
-                </button>
-              </form>
+                      {savingAbout ? "Saving..." : "Save About & Privacy"}
+                    </button>
+                  </form>
+                )}
+              </div>
             )}
-          </div>
+          </>
         )}
       </main>
 
-      {/* Profile Circle Action Sheet */}
       {showAvatarMenu && (
         <div
           onClick={() => setShowAvatarMenu(false)}
@@ -1739,15 +1981,23 @@ export default function PojaXProfileView({
               type="button"
               onClick={() => {
                 setShowAvatarMenu(false);
-                if (currentAvatarPhoto) {
-                  openPhotoModal(currentAvatarPhoto);
-                } else {
+                if (!currentAvatarPhoto) {
                   setNotice("No profile picture uploaded yet.");
+                  return;
                 }
+                if (!canOpenFullPhoto(currentAvatarPhoto)) {
+                  setNotice(
+                    "This profile picture is locked (Only me) and cannot be opened in full."
+                  );
+                  return;
+                }
+                openPhotoModal(currentAvatarPhoto);
               }}
               className="block w-full rounded-xl px-3 py-2.5 text-left hover:bg-slate-800"
             >
-              View profile picture
+              {currentAvatarPhoto && !canOpenFullPhoto(currentAvatarPhoto)
+                ? "Profile picture locked (Only me)"
+                : "View profile picture in full"}
             </button>
 
             {isOwnerMode && (
@@ -1762,6 +2012,20 @@ export default function PojaXProfileView({
                 >
                   Change / upload profile picture
                 </button>
+
+                {currentAvatarPhoto && (
+                  <button
+                    type="button"
+                    disabled={Boolean(deletingPhotoId)}
+                    onClick={() => {
+                      setShowAvatarMenu(false);
+                      void handleDeleteProfilePhoto(currentAvatarPhoto);
+                    }}
+                    className="block w-full rounded-xl px-3 py-2.5 text-left text-rose-300 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    Delete current profile picture
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1812,7 +2076,7 @@ export default function PojaXProfileView({
             <button
               type="button"
               onClick={() => setShowAvatarMenu(false)}
-              className="mt-1 block w-full rounded-xl bg-slate-800 py-2.5 text-center text-xs font-medium text-slate-200"
+              className="mt-1 block w-full rounded-xl bg-slate-800 py-2.5 text-center text-xs text-slate-200"
             >
               Cancel
             </button>
@@ -1820,9 +2084,9 @@ export default function PojaXProfileView({
         </div>
       )}
 
-      {/* Photo Editor Modal */}
       <PojaXPhotoEditorModal
         open={editorMode !== null}
+        mode={editorMode ?? "post"}
         title={
           editorMode === "avatar"
             ? "Change / Upload Profile Picture"
@@ -1833,7 +2097,6 @@ export default function PojaXProfileView({
         onConfirm={handleConfirmEditedPhoto}
       />
 
-      {/* Username Change Modal */}
       {showUsernameModal && isOwnerMode && (
         <div
           onClick={() => setShowUsernameModal(false)}
@@ -1844,7 +2107,7 @@ export default function PojaXProfileView({
             onSubmit={handleSaveUsername}
             className="w-full max-w-sm rounded-2xl border border-slate-700 bg-[#0f172a] p-4 text-xs text-white shadow-2xl"
           >
-            <h3 className="text-sm font-semibold text-white">Change Username</h3>
+            <h3 className="text-sm font-medium text-white">Change Username</h3>
             <p className="mt-1 text-slate-400">
               You can change your username once every 30 days. Only letters,
               numbers, underscores (_), and single dots (.) are permitted.
@@ -1869,7 +2132,7 @@ export default function PojaXProfileView({
               <button
                 type="submit"
                 disabled={savingUsername}
-                className="w-1/2 rounded-xl bg-sky-400 py-2 font-semibold text-slate-950 disabled:opacity-50"
+                className="w-1/2 rounded-xl bg-sky-400 py-2 font-medium text-slate-950 disabled:opacity-50"
               >
                 {savingUsername ? "Checking..." : "Save Username"}
               </button>
@@ -1878,7 +2141,6 @@ export default function PojaXProfileView({
         </div>
       )}
 
-      {/* Followers / Following Modal */}
       {followModalMode && (
         <div
           onClick={() => setFollowModalMode(null)}
@@ -1889,7 +2151,7 @@ export default function PojaXProfileView({
             className="max-h-[75vh] w-full max-w-sm overflow-y-auto rounded-2xl border border-slate-700 bg-[#0f172a] p-4 text-xs text-white shadow-2xl"
           >
             <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-sm font-semibold capitalize">
+              <h3 className="text-sm font-medium capitalize">
                 {followModalMode} (
                 {followModalMode === "followers"
                   ? followersList.length
@@ -1916,32 +2178,20 @@ export default function PojaXProfileView({
                   ? followersList
                   : followingList
                 ).map((person) => (
-                  <Link
+                  <div
                     key={person.id}
-                    href={`/profile/${encodeURIComponent(person.id)}`}
-                    onClick={() => setFollowModalMode(null)}
-                    className="flex items-center gap-2.5 rounded-xl p-2 hover:bg-slate-800"
+                    className="rounded-xl p-2 hover:bg-slate-800"
                   >
-                    {person.avatarUrl ? (
-                      <img
-                        src={person.avatarUrl}
-                        alt={person.fullName}
-                        className="h-9 w-9 rounded-full object-cover"
-                      />
-                    ) : (
-                      <span className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-800 text-xs font-medium text-white">
-                        {person.fullName.charAt(0).toUpperCase()}
-                      </span>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-medium text-white">
-                        {person.fullName}
-                      </p>
-                      <p className="truncate text-[11px] text-sky-300">
-                        @{person.username}
-                      </p>
-                    </div>
-                  </Link>
+                    <PojaXAvatarLink
+                      userId={person.id}
+                      name={person.fullName}
+                      username={person.username}
+                      avatarUrl={person.avatarUrl}
+                      sizeClass="h-9 w-9"
+                      showName
+                      onNavigate={() => setFollowModalMode(null)}
+                    />
+                  </div>
                 ))}
               </div>
             )}
@@ -1949,49 +2199,56 @@ export default function PojaXProfileView({
         </div>
       )}
 
-      {/* Profile Picture Like, Comment & Share Modal */}
       {activePhoto && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3">
-          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-700 bg-[#0f172a] p-4 text-white shadow-2xl">
-            <div className="mb-3 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-3">
+          <div className="max-h-[94vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-700 bg-[#0f172a] p-4 text-white shadow-2xl">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <PojaXAvatarLink
+                userId={profile.id}
+                name={profile.fullName}
+                username={profile.username}
+                avatarUrl={profile.avatarUrl}
+                sizeClass="h-8 w-8"
+                showName
+                subLabel={`profile picture • ${formatShortAge(
+                  activePhoto.createdAt
+                )}`}
+                onNavigate={() => setActivePhotoId(null)}
+              />
+
               <div className="flex items-center gap-2">
-                {profile.avatarUrl ? (
-                  <img
-                    src={profile.avatarUrl}
-                    alt={profile.fullName}
-                    className="h-8 w-8 rounded-full object-cover"
-                  />
-                ) : (
-                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-800 text-xs">
-                    {profile.fullName.charAt(0).toUpperCase()}
-                  </span>
+                {isOwnerMode && (
+                  <button
+                    type="button"
+                    disabled={deletingPhotoId === activePhoto.id}
+                    onClick={() => void handleDeleteProfilePhoto(activePhoto)}
+                    className="rounded-full bg-rose-500/20 px-3 py-1 text-xs text-rose-300 hover:bg-rose-500/30 disabled:opacity-50"
+                  >
+                    {deletingPhotoId === activePhoto.id
+                      ? "Deleting..."
+                      : "Delete"}
+                  </button>
                 )}
-                <div>
-                  <p className="text-xs font-medium text-white">
-                    {profile.fullName}
-                  </p>
-                  <p className="text-[10px] text-slate-400">
-                    profile picture • @{profile.username}
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setActivePhotoId(null)}
+                  className="rounded-full bg-slate-800 px-3 py-1 text-xs text-slate-200"
+                >
+                  Close
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setActivePhotoId(null)}
-                className="rounded-full bg-slate-800 px-3 py-1 text-xs text-slate-200"
-              >
-                Close
-              </button>
             </div>
 
-            <img
-              src={activePhoto.imageUrl}
-              alt={activePhoto.caption || profile.fullName}
-              className="max-h-[55vh] w-full rounded-xl bg-black object-contain"
-            />
+            <div className="flex w-full items-center justify-center overflow-hidden rounded-xl bg-black">
+              <img
+                src={activePhoto.imageUrl}
+                alt={activePhoto.caption || profile.fullName}
+                className="h-auto max-h-[70vh] w-full object-contain"
+              />
+            </div>
 
             {activePhoto.caption && (
-              <p className="mt-2 text-xs text-slate-200">
+              <p className="mt-2.5 text-xs text-slate-200">
                 {renderTextWithMentions(activePhoto.caption)}
               </p>
             )}
@@ -2039,19 +2296,20 @@ export default function PojaXProfileView({
                     key={cm.id}
                     className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-xs"
                   >
-                    <div className="flex items-center justify-between">
-                      <Link
-                        href={`/profile/${encodeURIComponent(cm.userId)}`}
-                        onClick={() => setActivePhotoId(null)}
-                        className="font-medium text-white hover:underline"
-                      >
-                        {cm.authorName}
-                      </Link>
+                    <div className="flex items-center justify-between gap-2">
+                      <PojaXAvatarLink
+                        userId={cm.userId}
+                        name={cm.authorName}
+                        avatarUrl={cm.authorAvatar}
+                        sizeClass="h-6 w-6"
+                        showName
+                        onNavigate={() => setActivePhotoId(null)}
+                      />
                       <span className="text-[10px] text-slate-400">
                         {formatShortAge(cm.createdAt)}
                       </span>
                     </div>
-                    <p className="mt-1 text-slate-200">
+                    <p className="mt-1.5 text-slate-200">
                       {renderTextWithMentions(cm.commentText)}
                     </p>
                   </div>
@@ -2070,7 +2328,7 @@ export default function PojaXProfileView({
               <button
                 type="submit"
                 disabled={postingComment || !newCommentText.trim()}
-                className="rounded-full bg-sky-400 px-4 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50"
+                className="rounded-full bg-sky-400 px-4 py-2 text-xs font-medium text-slate-950 disabled:opacity-50"
               >
                 {postingComment ? "..." : "Post"}
               </button>
@@ -2079,7 +2337,6 @@ export default function PojaXProfileView({
         </div>
       )}
 
-      {/* Reel / Video Modal */}
       {activeReel && activeReel.mediaUrl && (
         <div
           onClick={() => setActiveReel(null)}

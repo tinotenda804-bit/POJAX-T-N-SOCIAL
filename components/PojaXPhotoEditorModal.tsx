@@ -51,6 +51,7 @@ const IPHONE_FILTERS: FilterPreset[] = [
 
 export default function PojaXPhotoEditorModal({
   open,
+  mode = "post",
   title,
   initialPrivacy = "everyone",
   submitting = false,
@@ -58,12 +59,14 @@ export default function PojaXPhotoEditorModal({
   onConfirm,
 }: {
   open: boolean;
+  mode?: "avatar" | "post";
   title: string;
   initialPrivacy?: "everyone" | "followers" | "only_me";
   submitting?: boolean;
   onClose: () => void;
   onConfirm: (payload: {
-    blob: Blob;
+    fullBlob: Blob;
+    avatarBlob: Blob | null;
     fileName: string;
     caption: string;
     privacy: "everyone" | "followers" | "only_me";
@@ -81,6 +84,11 @@ export default function PojaXPhotoEditorModal({
     initialPrivacy
   );
 
+  // Circular avatar frame controls (zoom + pan X/Y)
+  const [circleZoom, setCircleZoom] = useState<number>(1.2);
+  const [circleOffsetX, setCircleOffsetX] = useState<number>(0);
+  const [circleOffsetY, setCircleOffsetY] = useState<number>(0);
+
   const imageElRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
@@ -97,6 +105,9 @@ export default function PojaXPhotoEditorModal({
       setCropAspect("original");
       setBrightness(100);
       setContrast(100);
+      setCircleZoom(1.2);
+      setCircleOffsetX(0);
+      setCircleOffsetY(0);
       setCaption("");
     }
   }, [open]);
@@ -128,16 +139,12 @@ export default function PojaXPhotoEditorModal({
     setSourceUrl(nextUrl);
   }
 
-  async function exportEditedBlob(): Promise<Blob | null> {
-    const img = imageElRef.current;
-    if (!img || !img.naturalWidth || !img.naturalHeight) return null;
-
+  function renderRotatedCanvas(img: HTMLImageElement): HTMLCanvasElement | null {
     const radians = (rotationDeg * Math.PI) / 180;
     const isQuarterTurn = rotationDeg % 180 !== 0;
     const rotatedW = isQuarterTurn ? img.naturalHeight : img.naturalWidth;
     const rotatedH = isQuarterTurn ? img.naturalWidth : img.naturalHeight;
 
-    // 1. Draw rotated image onto intermediate canvas
     const rotCanvas = document.createElement("canvas");
     rotCanvas.width = rotatedW;
     rotCanvas.height = rotatedH;
@@ -150,25 +157,29 @@ export default function PojaXPhotoEditorModal({
     rotCtx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
     rotCtx.restore();
 
-    // 2. Compute crop box from rotated dimensions
-    let cropW = rotatedW;
-    let cropH = rotatedH;
+    return rotCanvas;
+  }
 
-    if (cropAspect !== "original") {
+  async function exportFullPhotoBlob(
+    rotCanvas: HTMLCanvasElement
+  ): Promise<Blob | null> {
+    let cropW = rotCanvas.width;
+    let cropH = rotCanvas.height;
+
+    if (mode === "post" && cropAspect !== "original") {
       const targetRatio =
         cropAspect === "1:1" ? 1 : cropAspect === "4:5" ? 4 / 5 : 16 / 9;
-      const currentRatio = rotatedW / rotatedH;
+      const currentRatio = rotCanvas.width / rotCanvas.height;
       if (currentRatio > targetRatio) {
-        cropW = Math.round(rotatedH * targetRatio);
+        cropW = Math.round(rotCanvas.height * targetRatio);
       } else {
-        cropH = Math.round(rotatedW / targetRatio);
+        cropH = Math.round(rotCanvas.width / targetRatio);
       }
     }
 
-    const cropX = Math.floor((rotatedW - cropW) / 2);
-    const cropY = Math.floor((rotatedH - cropH) / 2);
+    const cropX = Math.floor((rotCanvas.width - cropW) / 2);
+    const cropY = Math.floor((rotCanvas.height - cropH) / 2);
 
-    // 3. Draw cropped & filtered result
     const outCanvas = document.createElement("canvas");
     outCanvas.width = cropW;
     outCanvas.height = cropH;
@@ -193,18 +204,80 @@ export default function PojaXPhotoEditorModal({
     });
   }
 
+  async function exportCircularAvatarBlob(
+    rotCanvas: HTMLCanvasElement
+  ): Promise<Blob | null> {
+    const size = 512;
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = size;
+    outCanvas.height = size;
+    const outCtx = outCanvas.getContext("2d");
+    if (!outCtx) return null;
+
+    const minDim = Math.min(rotCanvas.width, rotCanvas.height);
+    const sampleSize = Math.max(40, minDim / circleZoom);
+
+    const maxShiftX = Math.max(0, (rotCanvas.width - sampleSize) / 2);
+    const maxShiftY = Math.max(0, (rotCanvas.height - sampleSize) / 2);
+
+    const centerX = rotCanvas.width / 2 - (circleOffsetX / 100) * maxShiftX;
+    const centerY = rotCanvas.height / 2 - (circleOffsetY / 100) * maxShiftY;
+
+    const sx = Math.max(
+      0,
+      Math.min(rotCanvas.width - sampleSize, centerX - sampleSize / 2)
+    );
+    const sy = Math.max(
+      0,
+      Math.min(rotCanvas.height - sampleSize, centerY - sampleSize / 2)
+    );
+
+    outCtx.filter = combinedCssFilter || "none";
+    outCtx.drawImage(
+      rotCanvas,
+      sx,
+      sy,
+      sampleSize,
+      sampleSize,
+      0,
+      0,
+      size,
+      size
+    );
+
+    return new Promise((resolve) => {
+      outCanvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.92);
+    });
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!sourceUrl || submitting) return;
 
-    const blob = await exportEditedBlob();
-    if (!blob) {
-      setFileError("Could not process edited photo. Please try again.");
+    const img = imageElRef.current;
+    if (!img || !img.naturalWidth || !img.naturalHeight) {
+      setFileError("Photo is still loading. Please try again.");
       return;
     }
 
+    const rotCanvas = renderRotatedCanvas(img);
+    if (!rotCanvas) {
+      setFileError("Could not process photo.");
+      return;
+    }
+
+    const fullBlob = await exportFullPhotoBlob(rotCanvas);
+    if (!fullBlob) {
+      setFileError("Could not prepare full photo.");
+      return;
+    }
+
+    const avatarBlob =
+      mode === "avatar" ? await exportCircularAvatarBlob(rotCanvas) : null;
+
     await onConfirm({
-      blob,
+      fullBlob,
+      avatarBlob,
       fileName: `pojox-photo-${Date.now()}.jpg`,
       caption: caption.trim(),
       privacy,
@@ -224,7 +297,7 @@ export default function PojaXPhotoEditorModal({
         className="max-h-[94vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-700 bg-[#0f172a] p-4 text-xs text-white shadow-2xl"
       >
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">{title}</h3>
+          <h3 className="text-sm font-medium text-white">{title}</h3>
           <button
             type="button"
             onClick={onClose}
@@ -242,7 +315,7 @@ export default function PojaXPhotoEditorModal({
 
         {!sourceUrl ? (
           <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-600 bg-slate-900/70 p-8 text-center hover:border-sky-400">
-            <span className="text-sm font-medium text-sky-300">
+            <span className="text-sm text-sky-300">
               Select a photo from your device
             </span>
             <span className="mt-1 text-[11px] text-slate-400">
@@ -257,19 +330,93 @@ export default function PojaXPhotoEditorModal({
           </label>
         ) : (
           <div className="space-y-3">
-            {/* Full photo preview without cropping container */}
-            <div className="flex max-h-[44vh] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-black p-2">
-              <img
-                ref={imageElRef}
-                src={sourceUrl}
-                alt="Edited preview"
-                style={{
-                  filter: combinedCssFilter,
-                  transform: `rotate(${rotationDeg}deg)`,
-                }}
-                className="max-h-[40vh] w-auto max-w-full object-contain transition-all"
-              />
-            </div>
+            {/* Hidden full-resolution source image for canvas rendering */}
+            <img
+              ref={imageElRef}
+              src={sourceUrl}
+              alt="Source"
+              className="hidden"
+            />
+
+            {mode === "avatar" ? (
+              <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-black p-3">
+                <p className="text-center text-[11px] text-slate-300">
+                  Adjust the circle to choose which part shows on your avatar
+                  (full photo stays saved)
+                </p>
+
+                {/* Live Circular Avatar Crop Preview */}
+                <div className="relative mx-auto h-52 w-52 overflow-hidden rounded-full border-2 border-sky-400 bg-slate-900 shadow-lg">
+                  <img
+                    src={sourceUrl}
+                    alt="Avatar circle preview"
+                    style={{
+                      filter: combinedCssFilter,
+                      transform: `translate(${circleOffsetX}%, ${circleOffsetY}%) rotate(${rotationDeg}deg) scale(${circleZoom})`,
+                    }}
+                    className="h-full w-full object-cover transition-transform"
+                  />
+                </div>
+
+                {/* Circle Zoom & Position Sliders */}
+                <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900 p-2.5">
+                  <label className="block text-[11px] text-slate-300">
+                    Circle Zoom ({circleZoom.toFixed(1)}x)
+                    <input
+                      type="range"
+                      min={1}
+                      max={3}
+                      step={0.05}
+                      value={circleZoom}
+                      onChange={(e) => setCircleZoom(Number(e.target.value))}
+                      className="mt-1 w-full accent-sky-400"
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block text-[11px] text-slate-300">
+                      Left / Right
+                      <input
+                        type="range"
+                        min={-45}
+                        max={45}
+                        step={1}
+                        value={circleOffsetX}
+                        onChange={(e) =>
+                          setCircleOffsetX(Number(e.target.value))
+                        }
+                        className="mt-1 w-full accent-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-slate-300">
+                      Up / Down
+                      <input
+                        type="range"
+                        min={-45}
+                        max={45}
+                        step={1}
+                        value={circleOffsetY}
+                        onChange={(e) =>
+                          setCircleOffsetY(Number(e.target.value))
+                        }
+                        className="mt-1 w-full accent-sky-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex max-h-[44vh] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-black p-2">
+                <img
+                  src={sourceUrl}
+                  alt="Edited preview"
+                  style={{
+                    filter: combinedCssFilter,
+                    transform: `rotate(${rotationDeg}deg)`,
+                  }}
+                  className="max-h-[40vh] w-auto max-w-full object-contain transition-all"
+                />
+              </div>
+            )}
 
             {/* Rotate & Crop Controls */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 p-2">
@@ -281,29 +428,31 @@ export default function PojaXPhotoEditorModal({
                 Rotate 90°
               </button>
 
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    { id: "original", label: "Full" },
-                    { id: "1:1", label: "1:1" },
-                    { id: "4:5", label: "4:5" },
-                    { id: "16:9", label: "16:9" },
-                  ] as { id: CropAspect; label: string }[]
-                ).map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => setCropAspect(c.id)}
-                    className={`rounded-lg px-2 py-1 ${
-                      cropAspect === c.id
-                        ? "bg-sky-400 font-medium text-slate-950"
-                        : "bg-slate-800 text-slate-300"
-                    }`}
-                  >
-                    {c.label}
-                  </button>
-                ))}
-              </div>
+              {mode === "post" && (
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: "original", label: "Full" },
+                      { id: "1:1", label: "1:1" },
+                      { id: "4:5", label: "4:5" },
+                      { id: "16:9", label: "16:9" },
+                    ] as { id: CropAspect; label: string }[]
+                  ).map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => setCropAspect(c.id)}
+                      className={`rounded-lg px-2 py-1 ${
+                        cropAspect === c.id
+                          ? "bg-sky-400 text-slate-950"
+                          : "bg-slate-800 text-slate-300"
+                      }`}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <label className="cursor-pointer rounded-lg bg-slate-800 px-2.5 py-1.5 text-sky-300 hover:bg-slate-700">
                 Change
@@ -380,15 +529,21 @@ export default function PojaXPhotoEditorModal({
             >
               <option value="everyone">Visible to: Everyone</option>
               <option value="followers">Visible to: Followers only</option>
-              <option value="only_me">Visible to: Only me</option>
+              <option value="only_me">
+                Visible to: Only me (locks full photo view)
+              </option>
             </select>
 
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-xl bg-sky-400 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-50"
+              className="w-full rounded-xl bg-sky-400 py-2.5 text-xs font-medium text-slate-950 hover:bg-sky-300 disabled:opacity-50"
             >
-              {submitting ? "Posting Photo..." : "Post Photo"}
+              {submitting
+                ? "Saving..."
+                : mode === "avatar"
+                ? "Save Profile Picture"
+                : "Post Photo"}
             </button>
           </div>
         )}

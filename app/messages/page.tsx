@@ -9,6 +9,9 @@ import MediaCallComposer, {
   ChatTopBar,
   OutgoingMessageDraft,
 } from "@/components/messages/MediaCallComposer";
+import PojaXCallOverlay, {
+  CallSessionMode,
+} from "@/components/messages/PojaXCallOverlay";
 import { Coordinates } from "@/lib/pojaxLocation";
 import { MessagePrivacyMode } from "@/components/settings/MessagePrivacyBar";
 import { notifyCommentReplyAndMention } from "@/components/notifications/NotificationsCenter";
@@ -32,6 +35,8 @@ type UserThread = {
   myReplyCount: number;
   starred: boolean;
   blocked: boolean;
+  blockedByPeer: boolean;
+  paused: boolean;
   restricted: boolean;
   allowsDistance: boolean;
   coords: Coordinates | null;
@@ -157,6 +162,10 @@ function getBlockedUsersStorageKey(userId: string | null): string {
   return `pojax-blocked-users-${userId || "guest"}`;
 }
 
+function getPausedChatsStorageKey(userId: string | null): string {
+  return `pojax-paused-chats-${userId || "guest"}`;
+}
+
 function getDisappearing24hStorageKey(userId: string | null): string {
   return `pojax-disappearing-24h-${userId || "guest"}`;
 }
@@ -276,6 +285,32 @@ function saveBlockedUserIds(userId: string | null, ids: string[]) {
   try {
     window.localStorage.setItem(
       getBlockedUsersStorageKey(userId),
+      JSON.stringify(Array.from(new Set(ids)))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadPausedChatIds(userId: string | null): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(getPausedChatsStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.map((v) => String(v)).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePausedChatIds(userId: string | null, ids: string[]) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      getPausedChatsStorageKey(userId),
       JSON.stringify(Array.from(new Set(ids)))
     );
   } catch {
@@ -720,7 +755,12 @@ export default function MessagesPage() {
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [chatNotice, setChatNotice] = useState<string | null>(null);
 
-  const [callMode, setCallMode] = useState<"none" | "voice" | "video">("none");
+  // Voice & Video Call state
+  const [callMode, setCallMode] = useState<CallSessionMode>("none");
+  const [callPeerId, setCallPeerId] = useState<string | null>(null);
+  const [isIncomingCall, setIsIncomingCall] = useState(false);
+  const [incomingCallOffer, setIncomingCallOffer] =
+    useState<RTCSessionDescriptionInit | null>(null);
   const [cameraOn, setCameraOn] = useState(true);
   const [micOn, setMicOn] = useState(true);
 
@@ -846,6 +886,47 @@ export default function MessagesPage() {
       }
     };
   }, []);
+
+  // Global Incoming Call Listener for this user
+  useEffect(() => {
+    if (!currentUserId) return;
+
+    const ringChannel = supabase.channel(`pojax-ring-${currentUserId}`);
+
+    ringChannel
+      .on("broadcast", { event: "incoming-call" }, ({ payload }) => {
+        const msg = payload as {
+          fromUserId?: string;
+          toUserId?: string;
+          mode?: "voice" | "video";
+          sdp?: RTCSessionDescriptionInit;
+        };
+        if (
+          !msg ||
+          msg.toUserId !== currentUserId ||
+          !msg.fromUserId ||
+          !msg.mode ||
+          !msg.sdp
+        ) {
+          return;
+        }
+
+        const senderThread = threads.find((t) => t.userId === msg.fromUserId);
+        if (senderThread?.blocked || senderThread?.blockedByPeer) return;
+
+        setCallPeerId(msg.fromUserId);
+        setActiveUserId(msg.fromUserId);
+        setChatOpen(true);
+        setIsIncomingCall(true);
+        setIncomingCallOffer(msg.sdp);
+        setCallMode(msg.mode);
+      })
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(ringChannel);
+    };
+  }, [supabase, currentUserId, threads]);
 
   useEffect(() => {
     if (!currentUserId || !activeStatusEnabled) {
@@ -1127,8 +1208,10 @@ export default function MessagesPage() {
         setReadReceiptsEnabled(loadReadReceiptsEnabled(authedId));
         const disappearOn = loadDisappearing24hEnabled(authedId);
         setDisappearing24hEnabled(disappearOn);
-        const blockedList = loadBlockedUserIds(authedId);
-        const blockedSet = new Set(blockedList);
+        const localBlockedList = loadBlockedUserIds(authedId);
+        const blockedByMeSet = new Set(localBlockedList);
+        const blockedByPeerSet = new Set<string>();
+        const pausedSet = new Set(loadPausedChatIds(authedId));
 
         const existingHash = loadSavedPinHash(authedId);
         setSavedPinHash(existingHash);
@@ -1144,6 +1227,27 @@ export default function MessagesPage() {
         const nextFollowers = new Set<string>();
 
         if (authedId) {
+          // Load universal database blocks
+          const { data: blockRows } = await supabase
+            .from("user_blocks")
+            .select("blocker_id, blocked_id")
+            .or(`blocker_id.eq.${authedId},blocked_id.eq.${authedId}`);
+
+          if (Array.isArray(blockRows)) {
+            for (const b of blockRows) {
+              const br = b as Record<string, unknown>;
+              const blocker = String(br.blocker_id || "");
+              const blocked = String(br.blocked_id || "");
+              if (blocker === authedId && blocked) {
+                blockedByMeSet.add(blocked);
+              }
+              if (blocked === authedId && blocker) {
+                blockedByPeerSet.add(blocker);
+              }
+            }
+            saveBlockedUserIds(authedId, Array.from(blockedByMeSet));
+          }
+
           const { data: myProfile } = await supabase
             .from("member_public_profiles")
             .select("message_privacy, full_name, username")
@@ -1171,10 +1275,22 @@ export default function MessagesPage() {
               const row = f as Record<string, unknown>;
               const follower = String(row.follower_id || "");
               const following = String(row.following_id || "");
-              if (follower === authedId && following && following !== authedId) {
+              if (
+                follower === authedId &&
+                following &&
+                following !== authedId &&
+                !blockedByMeSet.has(following) &&
+                !blockedByPeerSet.has(following)
+              ) {
                 nextFollowing.add(following);
               }
-              if (following === authedId && follower && follower !== authedId) {
+              if (
+                following === authedId &&
+                follower &&
+                follower !== authedId &&
+                !blockedByMeSet.has(follower) &&
+                !blockedByPeerSet.has(follower)
+              ) {
                 nextFollowers.add(follower);
               }
             }
@@ -1262,6 +1378,10 @@ export default function MessagesPage() {
 
           if (uid === authedId) continue;
 
+          const isBlockedByMe = blockedByMeSet.has(uid);
+          const isBlockedByPeer = blockedByPeerSet.has(uid);
+          const disconnected = isBlockedByMe || isBlockedByPeer;
+
           const lastLoginAt =
             parseTimestampMs(r.last_seen_at) ||
             parseTimestampMs(r.last_sign_in_at) ||
@@ -1281,21 +1401,28 @@ export default function MessagesPage() {
               : rawUsername
               ? `@${rawUsername}`
               : "@user",
-            avatarUrl: isPrivate ? null : rawAvatar,
+            avatarUrl: disconnected || isPrivate ? null : rawAvatar,
             isPrivate,
             messagePrivacy: parsePrivacyMode(r.message_privacy),
-            isOnline: statusOn ? explicitlyOnline && recentlyActive : false,
-            lastLoginAt,
+            isOnline:
+              !disconnected && statusOn
+                ? explicitlyOnline && recentlyActive
+                : false,
+            lastLoginAt: disconnected ? 0 : lastLoginAt,
             lastMessageAt: 0,
             unreadCount: 0,
             messageCount: 0,
             myReplyCount: 0,
             starred: false,
-            blocked: blockedSet.has(uid),
+            blocked: isBlockedByMe,
+            blockedByPeer: isBlockedByPeer,
+            paused: pausedSet.has(uid),
             restricted: false,
-            allowsDistance: !isPrivate,
+            allowsDistance: !disconnected && !isPrivate,
             coords: null,
-            previewText: "Start Conversation",
+            previewText: isBlockedByMe
+              ? "Blocked everywhere"
+              : "Start Conversation",
           };
 
           dedupedByUserId.set(uid, nextThread);
@@ -1360,9 +1487,11 @@ export default function MessagesPage() {
                 ...t,
                 messageCount: threadMsgs.length,
                 myReplyCount: myReplies,
-                unreadCount: unreadIncoming.length,
+                unreadCount: t.blocked || t.paused ? 0 : unreadIncoming.length,
                 lastMessageAt: latestTs,
-                previewText: latest
+                previewText: t.blocked
+                  ? "Blocked everywhere"
+                  : latest
                   ? buildPreviewFromMessage(latest)
                   : "Start Conversation",
               };
@@ -1418,6 +1547,13 @@ export default function MessagesPage() {
             return;
           }
 
+          const senderThread = threads.find(
+            (t) => t.userId === normalized.senderId
+          );
+          if (senderThread?.blocked || senderThread?.blockedByPeer) {
+            return;
+          }
+
           const isCurrentlyOpen =
             chatOpen && activeUserId === normalized.senderId;
 
@@ -1458,7 +1594,8 @@ export default function MessagesPage() {
                 lastMessageAt: createdMs,
                 messageCount: t.messageCount + 1,
                 previewText: buildPreviewFromMessage(hydrated),
-                unreadCount: isCurrentlyOpen ? 0 : t.unreadCount + 1,
+                unreadCount:
+                  isCurrentlyOpen || t.paused ? 0 : t.unreadCount + 1,
               };
             })
           );
@@ -1566,6 +1703,7 @@ export default function MessagesPage() {
     activeUserId,
     chatOpen,
     activeStatusEnabled,
+    threads,
     createSignedUrlForPath,
   ]);
 
@@ -1583,14 +1721,27 @@ export default function MessagesPage() {
 
   async function handleFollowToggle(peerId: string) {
     if (!currentUserId || peerId === currentUserId) return;
+    const peer = threads.find((t) => t.userId === peerId);
+    if (peer?.blocked || peer?.blockedByPeer) {
+      setChatNotice("Unblock this person first to reconnect.");
+      return;
+    }
+
     const alreadyFollowing = followingIds.has(peerId);
 
     if (alreadyFollowing) {
-      await supabase
-        .from("follows")
-        .delete()
-        .eq("follower_id", currentUserId)
-        .eq("following_id", peerId);
+      await Promise.all([
+        supabase
+          .from("follows")
+          .delete()
+          .eq("follower_id", currentUserId)
+          .eq("following_id", peerId),
+        supabase
+          .from("user_follows")
+          .delete()
+          .eq("follower_id", currentUserId)
+          .eq("following_id", peerId),
+      ]);
 
       setFollowingIds((prev) => {
         const next = new Set(prev);
@@ -1598,13 +1749,22 @@ export default function MessagesPage() {
         return next;
       });
     } else {
-      await supabase.from("follows").upsert(
-        {
-          follower_id: currentUserId,
-          following_id: peerId,
-        },
-        { onConflict: "follower_id,following_id" }
-      );
+      await Promise.all([
+        supabase.from("follows").upsert(
+          {
+            follower_id: currentUserId,
+            following_id: peerId,
+          },
+          { onConflict: "follower_id,following_id" }
+        ),
+        supabase.from("user_follows").upsert(
+          {
+            follower_id: currentUserId,
+            following_id: peerId,
+          },
+          { onConflict: "follower_id,following_id" }
+        ),
+      ]);
 
       setFollowingIds((prev) => {
         const next = new Set(prev);
@@ -1616,6 +1776,8 @@ export default function MessagesPage() {
 
   const canPeerSeeMyPrivateInfoAndStatus = useCallback(
     (peerId: string): boolean => {
+      const peer = threads.find((t) => t.userId === peerId);
+      if (peer?.blocked || peer?.blockedByPeer) return false;
       const state = getFollowState(peerId);
       if (state === "friends") return true;
       if (messagePrivacy === "followers_or_following") {
@@ -1626,12 +1788,12 @@ export default function MessagesPage() {
       ).length;
       return myRepliesToPeer >= REQUIRED_REPLIES_FOR_EVERYONE_ACCESS;
     },
-    [getFollowState, messagePrivacy, messages, currentUserId]
+    [threads, getFollowState, messagePrivacy, messages, currentUserId]
   );
 
   const enrichedThreads = useMemo(() => {
     return threads.map((t) => {
-      if (!activeStatusEnabled) {
+      if (!activeStatusEnabled || t.blocked || t.blockedByPeer) {
         return { ...t, isOnline: false };
       }
       const inPresenceChannel = onlineUserIds.has(t.userId);
@@ -1650,7 +1812,11 @@ export default function MessagesPage() {
   const friendsList = useMemo(
     () =>
       enrichedThreads.filter(
-        (t) => followingIds.has(t.userId) && followerIds.has(t.userId)
+        (t) =>
+          !t.blocked &&
+          !t.blockedByPeer &&
+          followingIds.has(t.userId) &&
+          followerIds.has(t.userId)
       ),
     [enrichedThreads, followingIds, followerIds]
   );
@@ -1661,7 +1827,7 @@ export default function MessagesPage() {
         const isFriend =
           followingIds.has(t.userId) && followerIds.has(t.userId);
         const hasReq = Boolean(requestsByPeerId[t.userId]);
-        return t.messageCount > 0 || isFriend || hasReq;
+        return t.messageCount > 0 || isFriend || hasReq || t.blocked;
       })
       .sort((a, b) => {
         const aHasMsg = a.messageCount > 0 ? 1 : 0;
@@ -1689,6 +1855,7 @@ export default function MessagesPage() {
       .filter(
         (t) =>
           !t.blocked &&
+          !t.blockedByPeer &&
           !(followingIds.has(t.userId) && followerIds.has(t.userId))
       )
       .slice(0, 6);
@@ -1696,13 +1863,15 @@ export default function MessagesPage() {
 
   const liveSearchSuggestions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase().replace(/^@+/, "");
-    const pool = [...enrichedThreads].sort((a, b) => {
-      const aFriend =
-        followingIds.has(a.userId) && followerIds.has(a.userId) ? 1 : 0;
-      const bFriend =
-        followingIds.has(b.userId) && followerIds.has(b.userId) ? 1 : 0;
-      return bFriend - aFriend;
-    });
+    const pool = enrichedThreads
+      .filter((t) => !t.blocked && !t.blockedByPeer)
+      .sort((a, b) => {
+        const aFriend =
+          followingIds.has(a.userId) && followerIds.has(a.userId) ? 1 : 0;
+        const bFriend =
+          followingIds.has(b.userId) && followerIds.has(b.userId) ? 1 : 0;
+        return bFriend - aFriend;
+      });
     if (!q) return pool.slice(0, 8);
     return pool.filter((t) => {
       const parts = t.name.toLowerCase().split(/\s+/);
@@ -1717,6 +1886,13 @@ export default function MessagesPage() {
   const activeThread = useMemo(
     () => enrichedThreads.find((t) => t.userId === activeUserId) || null,
     [enrichedThreads, activeUserId]
+  );
+
+  const callPeerThread = useMemo(
+    () =>
+      enrichedThreads.find((t) => t.userId === (callPeerId || activeUserId)) ||
+      null,
+    [enrichedThreads, callPeerId, activeUserId]
   );
 
   const activeGroup = useMemo(
@@ -1758,7 +1934,14 @@ export default function MessagesPage() {
 
   const requiresChatRequest = useMemo(() => {
     if (!activeThread || !currentUserId) return false;
-    if (activeThread.blocked || activeThread.restricted) return false;
+    if (
+      activeThread.blocked ||
+      activeThread.blockedByPeer ||
+      activeThread.restricted ||
+      activeThread.paused
+    ) {
+      return false;
+    }
     const fState = getFollowState(activeThread.userId);
     if (fState === "friends") return false;
     if (activeThread.messagePrivacy === "everyone") return false;
@@ -1771,19 +1954,33 @@ export default function MessagesPage() {
   }, [activeThread, canPeerSeeMyPrivateInfoAndStatus]);
 
   const peerIsTypingNow = useMemo(() => {
-    if (!activeThread || !activeStatusEnabled || !canPeerSeeMyDetails) return false;
+    if (
+      !activeThread ||
+      !activeStatusEnabled ||
+      !canPeerSeeMyDetails ||
+      activeThread.blocked ||
+      activeThread.blockedByPeer
+    ) {
+      return false;
+    }
     return typingUserIds.has(activeThread.userId);
   }, [activeThread, activeStatusEnabled, canPeerSeeMyDetails, typingUserIds]);
 
   const blockedReason = useMemo(() => {
     if (!currentUserId) {
-      return "Sign in to send messages on POJAX.";
+      return "Sign in to send messages on POJAX T-N.";
     }
     if (!activeThread) {
       return "Select a person from the list or search at the top to start a chat.";
     }
     if (activeThread.blocked) {
-      return `You blocked ${activeThread.name}. Unblock in Settings to message.`;
+      return `You blocked ${activeThread.name} everywhere. Tap their name or Settings to unblock and reconnect.`;
+    }
+    if (activeThread.blockedByPeer) {
+      return `You are disconnected from ${activeThread.name}.`;
+    }
+    if (activeThread.paused) {
+      return `Chat with ${activeThread.name} is paused. Resume chat in Settings to send messages.`;
     }
     if (activeThread.restricted) {
       return `${activeThread.name} is restricted in this chat.`;
@@ -1811,9 +2008,42 @@ export default function MessagesPage() {
     [currentUserId, activeStatusEnabled, activeUserId]
   );
 
+  const handleStartCall = useCallback(
+    async (mode: "voice" | "video") => {
+      if (!activeThread || !currentUserId || blockedReason) {
+        if (blockedReason) setChatNotice(blockedReason);
+        return;
+      }
+
+      setCallPeerId(activeThread.userId);
+      setIsIncomingCall(false);
+      setIncomingCallOffer(null);
+      setCallMode(mode);
+
+      const ringCh = supabase.channel(`pojax-ring-${activeThread.userId}`);
+      ringCh.subscribe(async (status) => {
+        if (status === "SUBSCRIBED") {
+          await ringCh.send({
+            type: "broadcast",
+            event: "incoming-call",
+            payload: {
+              fromUserId: currentUserId,
+              toUserId: activeThread.userId,
+              mode,
+              sdp: { type: "offer", sdp: "ring" },
+            },
+          });
+          void supabase.removeChannel(ringCh);
+        }
+      });
+    },
+    [activeThread, currentUserId, blockedReason, supabase]
+  );
+
   async function handleSendChatRequest(e: React.FormEvent) {
     e.preventDefault();
     if (!currentUserId || !activeThread || submittingRequest) return;
+    if (activeThread.blocked || activeThread.blockedByPeer) return;
     setSubmittingRequest(true);
     try {
       const initialNote =
@@ -1927,7 +2157,6 @@ export default function MessagesPage() {
       setSelectedMsgId(null);
       setEditingMsgId(null);
       setChatNotice(null);
-      setCallMode("none");
       markThreadAsRead(userId);
     },
     [markThreadAsRead]
@@ -2345,6 +2574,27 @@ export default function MessagesPage() {
     );
   }
 
+  function handleTogglePauseChat(userId: string) {
+    setThreads((prev) => {
+      const updated = prev.map((t) => {
+        if (t.userId !== userId) return t;
+        const nextPaused = !t.paused;
+        setChatNotice(
+          nextPaused
+            ? `Paused chat with ${t.name}. Notifications and sending are paused.`
+            : `Resumed chat with ${t.name}.`
+        );
+        return { ...t, paused: nextPaused };
+      });
+      savePausedChatIds(
+        currentUserId,
+        updated.filter((t) => t.paused).map((t) => t.userId)
+      );
+      return updated;
+    });
+    setChatSettingsOpen(false);
+  }
+
   function handleLocationCaptured(coords: Coordinates) {
     if (!activeThread) return;
     setThreads((prev) =>
@@ -2676,7 +2926,9 @@ export default function MessagesPage() {
               messageCount: 0,
               unreadCount: 0,
               lastMessageAt: 0,
-              previewText: "Start Conversation",
+              previewText: t.blocked
+                ? "Blocked everywhere"
+                : "Start Conversation",
             }
           : t
       )
@@ -2845,18 +3097,63 @@ export default function MessagesPage() {
       prev.map((m) => (m.id === msgId ? { ...m, reported: true } : m))
     );
     setSelectedMsgId(null);
-    setChatNotice("Message reported to POJAX safety.");
+    setChatNotice("Message reported to POJAX T-N safety.");
   }
 
-  function handleApplyBlockDecision(alsoDeleteConversation: boolean) {
-    if (!blockPromptTarget) return;
+  // Universal Platform Block: disconnects follows in both directions, persists in DB & localStorage
+  async function handleApplyBlockDecision(alsoDeleteConversation: boolean) {
+    if (!blockPromptTarget || !currentUserId) return;
     const { userId: targetPeerId, name: targetName } = blockPromptTarget;
     setBlockPromptTarget(null);
     setChatSettingsOpen(false);
+    setCallMode("none");
+
+    await supabase.from("user_blocks").upsert(
+      {
+        blocker_id: currentUserId,
+        blocked_id: targetPeerId,
+      },
+      { onConflict: "blocker_id,blocked_id" }
+    );
+
+    await Promise.all([
+      supabase
+        .from("follows")
+        .delete()
+        .or(
+          `and(follower_id.eq.${currentUserId},following_id.eq.${targetPeerId}),and(follower_id.eq.${targetPeerId},following_id.eq.${currentUserId})`
+        ),
+      supabase
+        .from("user_follows")
+        .delete()
+        .or(
+          `and(follower_id.eq.${currentUserId},following_id.eq.${targetPeerId}),and(follower_id.eq.${targetPeerId},following_id.eq.${currentUserId})`
+        ),
+    ]);
+
+    setFollowingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(targetPeerId);
+      return next;
+    });
+    setFollowerIds((prev) => {
+      const next = new Set(prev);
+      next.delete(targetPeerId);
+      return next;
+    });
 
     setThreads((prev) => {
       const updated = prev.map((t) =>
-        t.userId === targetPeerId ? { ...t, blocked: true } : t
+        t.userId === targetPeerId
+          ? {
+              ...t,
+              blocked: true,
+              isOnline: false,
+              lastLoginAt: 0,
+              allowsDistance: false,
+              previewText: "Blocked everywhere",
+            }
+          : t
       );
       saveBlockedUserIds(
         currentUserId,
@@ -2866,22 +3163,36 @@ export default function MessagesPage() {
     });
 
     if (alsoDeleteConversation) {
-      void permanentlyDeleteConversation(targetPeerId).then(() => {
-        setChatNotice(
-          `Blocked ${targetName} and permanently deleted the conversation and files.`
-        );
-      });
+      await permanentlyDeleteConversation(targetPeerId);
+      setChatNotice(
+        `Blocked ${targetName} everywhere, disconnected your connection, and deleted the conversation.`
+      );
     } else {
-      setChatNotice(`Blocked ${targetName}.`);
+      setChatNotice(
+        `Blocked ${targetName} everywhere and disconnected your connection until you unblock.`
+      );
     }
   }
 
-  function handleToggleBlockPeer() {
-    if (!activeThread) return;
+  async function handleToggleBlockPeer() {
+    if (!activeThread || !currentUserId) return;
     if (activeThread.blocked) {
+      await supabase
+        .from("user_blocks")
+        .delete()
+        .eq("blocker_id", currentUserId)
+        .eq("blocked_id", activeThread.userId);
+
       setThreads((prev) => {
         const updated = prev.map((t) =>
-          t.userId === activeThread.userId ? { ...t, blocked: false } : t
+          t.userId === activeThread.userId
+            ? {
+                ...t,
+                blocked: false,
+                allowsDistance: !t.isPrivate,
+                previewText: "Start Conversation",
+              }
+            : t
         );
         saveBlockedUserIds(
           currentUserId,
@@ -2890,7 +3201,9 @@ export default function MessagesPage() {
         return updated;
       });
       setChatSettingsOpen(false);
-      setChatNotice(`Unblocked ${activeThread.name}.`);
+      setChatNotice(
+        `Unblocked ${activeThread.name} everywhere. You can follow and connect again.`
+      );
       return;
     }
 
@@ -3042,8 +3355,32 @@ export default function MessagesPage() {
       style={{ backgroundColor: appearance.bgColor }}
       className="min-h-screen text-white transition-colors"
     >
+      <PojaXCallOverlay
+        supabase={supabase}
+        currentUserId={currentUserId}
+        currentUserName={currentUserName}
+        peerId={callPeerThread?.userId || null}
+        peerName={callPeerThread?.name || "User"}
+        peerAvatarUrl={
+          callPeerThread && canPeerSeeMyPrivateInfoAndStatus(callPeerThread.userId)
+            ? callPeerThread.avatarUrl
+            : null
+        }
+        callMode={callMode}
+        isIncoming={isIncomingCall}
+        incomingOffer={incomingCallOffer}
+        onCloseCall={(summaryNote) => {
+          setCallMode("none");
+          setIsIncomingCall(false);
+          setIncomingCallOffer(null);
+          if (summaryNote) {
+            setChatNotice(summaryNote);
+          }
+        }}
+      />
+
       {groupChatOpen && activeGroup ? (
-        <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
+        <div className="fixed inset-0 mx-auto flex max-w-2xl flex-col overflow-hidden">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-[#0b1628] px-3 py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
               <button
@@ -3451,7 +3788,7 @@ export default function MessagesPage() {
                     : "border border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
                 }`}
               >
-                All Messages{totalUnread >= 1 ? ` (${totalUnread})` : ""}
+                All{totalUnread >= 1 ? ` (${totalUnread})` : ""}
               </button>
               <button
                 type="button"
@@ -3462,7 +3799,7 @@ export default function MessagesPage() {
                     : "border border-slate-700 bg-[#0b1628] text-slate-200 hover:border-[#06b6d4]"
                 }`}
               >
-                Unread Messages{totalUnread >= 1 ? ` (${totalUnread})` : ""}
+                Unread{totalUnread >= 1 ? ` (${totalUnread})` : ""}
               </button>
               <button
                 type="button"
@@ -3522,7 +3859,7 @@ export default function MessagesPage() {
               <div className="max-h-64 space-y-1.5 overflow-y-auto">
                 {liveSearchSuggestions.length === 0 ? (
                   <p className="py-3 text-xs text-[#94a3b8]">
-                    No POJAX users matched &ldquo;{searchQuery}&rdquo;.
+                    No POJAX T-N users matched &ldquo;{searchQuery}&rdquo;.
                   </p>
                 ) : (
                   liveSearchSuggestions.map((person) => {
@@ -3898,16 +4235,18 @@ export default function MessagesPage() {
                               sizeClassName="h-11 w-11"
                             />
                           </Link>
-                          {activeStatusEnabled && canSeePeerDetails && (
-                            <span
-                              title={person.isOnline ? "Online" : "Offline"}
-                              className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
-                                person.isOnline
-                                  ? "bg-emerald-400"
-                                  : "bg-amber-300"
-                              }`}
-                            />
-                          )}
+                          {activeStatusEnabled &&
+                            canSeePeerDetails &&
+                            !person.blocked && (
+                              <span
+                                title={person.isOnline ? "Online" : "Offline"}
+                                className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-[#050914] ${
+                                  person.isOnline
+                                    ? "bg-emerald-400"
+                                    : "bg-amber-300"
+                                }`}
+                              />
+                            )}
                         </div>
 
                         <button
@@ -3919,12 +4258,23 @@ export default function MessagesPage() {
                             <span className="truncate text-xs font-black text-white">
                               {person.name}
                             </span>
-                            {fState === "friends" && (
-                              <span className="shrink-0 rounded-full bg-[#06b6d4]/15 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
-                                Friends
+                            {person.blocked ? (
+                              <span className="shrink-0 rounded-full bg-rose-500/20 px-2 py-0.5 text-[9px] font-bold text-rose-300">
+                                Blocked
+                              </span>
+                            ) : (
+                              fState === "friends" && (
+                                <span className="shrink-0 rounded-full bg-[#06b6d4]/15 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
+                                  Friends
+                                </span>
+                              )
+                            )}
+                            {person.paused && !person.blocked && (
+                              <span className="shrink-0 rounded-full bg-amber-500/20 px-2 py-0.5 text-[9px] font-bold text-amber-300">
+                                Paused
                               </span>
                             )}
-                            {hasPendingIncomingReq && (
+                            {hasPendingIncomingReq && !person.blocked && (
                               <span className="shrink-0 rounded-full bg-[#06b6d4]/20 px-2 py-0.5 text-[9px] font-bold text-[#67e8f9]">
                                 Request
                               </span>
@@ -3937,7 +4287,9 @@ export default function MessagesPage() {
                                 : "font-normal text-[#94a3b8]"
                             }`}
                           >
-                            {hasPendingIncomingReq && incomingReq.initialMessage
+                            {hasPendingIncomingReq &&
+                            incomingReq.initialMessage &&
+                            !person.blocked
                               ? `Request: ${incomingReq.initialMessage}`
                               : person.previewText}
                           </p>
@@ -3957,109 +4309,143 @@ export default function MessagesPage() {
           )}
         </div>
       ) : (
-        <div className="mx-auto flex h-screen max-w-2xl flex-col overflow-hidden">
-          <ChatTopBar
-            recipientName={activeThread?.name || "User"}
-            recipientHandle={
-              canPeerSeeMyDetails ? activeThread?.handle || "@user" : "@user"
-            }
-            recipientAvatarUrl={
-              canPeerSeeMyDetails ? activeThread?.avatarUrl || null : null
-            }
-            presenceText={
-              activeThread
-                ? formatLoginPresence(
-                    activeStatusEnabled,
-                    activeThread.isOnline,
-                    activeThread.lastLoginAt,
-                    nowMs
-                  )
-                : "Offline"
-            }
-            isOnline={Boolean(activeStatusEnabled && activeThread?.isOnline)}
-            showPresenceBadge={Boolean(activeStatusEnabled && canPeerSeeMyDetails)}
-            starred={Boolean(activeThread?.starred)}
-            callMode={callMode}
-            cameraOn={cameraOn}
-            micOn={micOn}
-            disabled={!activeThread || Boolean(blockedReason)}
-            onBack={() => {
-              handleTypingChange(false);
-              setChatOpen(false);
-              setChatSettingsOpen(false);
-              setSelectedMsgId(null);
-              setEditingMsgId(null);
-              setCallMode("none");
-            }}
-            onStartVoiceCall={() => setCallMode("voice")}
-            onStartVideoCall={() => setCallMode("video")}
-            onEndCall={() => setCallMode("none")}
-            onToggleCamera={() => setCameraOn((prev) => !prev)}
-            onToggleMic={() => setMicOn((prev) => !prev)}
-            onToggleStar={
-              activeThread ? () => toggleStar(activeThread.userId) : undefined
-            }
-            onToggleSettings={
-              activeThread
-                ? () => setChatSettingsOpen((prev) => !prev)
-                : undefined
-            }
-          />
-
-          {activeThread && (
-            <div className="flex shrink-0 items-center justify-between border-b border-slate-800/80 bg-[#0b1628]/80 px-4 py-1.5 text-[11px]">
-              <span className="truncate text-[#94a3b8]">
-                Chatting with{" "}
-                <Link
-                  href={getUserProfileHref(activeThread.userId)}
-                  className="font-bold text-[#67e8f9] hover:underline"
-                >
-                  {activeThread.name}
-                </Link>
-              </span>
-              <Link
-                href={getUserProfileHref(activeThread.userId)}
-                className="shrink-0 font-bold text-[#67e8f9] hover:underline"
-              >
-                View Profile
-              </Link>
-            </div>
-          )}
+        <div className="fixed inset-0 mx-auto flex max-w-2xl flex-col overflow-hidden">
+          <div className="shrink-0">
+            <ChatTopBar
+              recipientName={activeThread?.name || "User"}
+              recipientHandle={
+                canPeerSeeMyDetails ? activeThread?.handle || "@user" : "@user"
+              }
+              recipientAvatarUrl={
+                canPeerSeeMyDetails ? activeThread?.avatarUrl || null : null
+              }
+              presenceText={
+                activeThread?.blocked
+                  ? "Blocked"
+                  : activeThread
+                  ? formatLoginPresence(
+                      activeStatusEnabled,
+                      activeThread.isOnline,
+                      activeThread.lastLoginAt,
+                      nowMs
+                    )
+                  : "Offline"
+              }
+              isOnline={Boolean(
+                activeStatusEnabled &&
+                  activeThread?.isOnline &&
+                  !activeThread?.blocked
+              )}
+              showPresenceBadge={Boolean(
+                activeStatusEnabled &&
+                  canPeerSeeMyDetails &&
+                  !activeThread?.blocked
+              )}
+              starred={Boolean(activeThread?.starred)}
+              callMode={callMode}
+              cameraOn={cameraOn}
+              micOn={micOn}
+              disabled={!activeThread || Boolean(blockedReason)}
+              onBack={() => {
+                handleTypingChange(false);
+                setChatOpen(false);
+                setChatSettingsOpen(false);
+                setSelectedMsgId(null);
+                setEditingMsgId(null);
+                setCallMode("none");
+              }}
+              onStartVoiceCall={() => void handleStartCall("voice")}
+              onStartVideoCall={() => void handleStartCall("video")}
+              onEndCall={() => setCallMode("none")}
+              onToggleCamera={() => setCameraOn((prev) => !prev)}
+              onToggleMic={() => setMicOn((prev) => !prev)}
+              onToggleStar={
+                activeThread ? () => toggleStar(activeThread.userId) : undefined
+              }
+              onToggleSettings={
+                activeThread
+                  ? () => setChatSettingsOpen((prev) => !prev)
+                  : undefined
+              }
+            />
+          </div>
 
           {chatSettingsOpen && activeThread && (
-            <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-xl">
-              <div className="flex items-center justify-between pb-1">
-                <Link
-                  href={getUserProfileHref(activeThread.userId)}
-                  className="font-black text-white hover:text-[#67e8f9]"
-                >
-                  Chat Settings — {activeThread.name}
-                </Link>
+            <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <div className="flex items-center gap-2.5">
+                  <AvatarCircle
+                    name={activeThread.name}
+                    avatarUrl={
+                      canPeerSeeMyDetails ? activeThread.avatarUrl : null
+                    }
+                    sizeClassName="h-9 w-9"
+                  />
+                  <div>
+                    <p className="font-black text-white">{activeThread.name}</p>
+                    <p className="text-[10px] text-[#67e8f9]">
+                      {activeThread.blocked
+                        ? "Blocked everywhere • Disconnected"
+                        : getFollowState(activeThread.userId) === "friends"
+                        ? "Friends"
+                        : getFollowState(activeThread.userId) === "following"
+                        ? "Following"
+                        : getFollowState(activeThread.userId) === "follow_back"
+                        ? "Follows you"
+                        : "Not connected"}
+                    </p>
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={() => setChatSettingsOpen(false)}
-                  className="text-[11px] font-bold text-slate-400 hover:text-white"
+                  className="rounded-lg bg-[#050914] px-2.5 py-1 text-[11px] font-bold text-slate-300 hover:text-white"
                 >
                   Close
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => void handleFollowToggle(activeThread.userId)}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
-              >
-                <span>Connection Status</span>
-                <span className="text-[11px] font-bold text-[#67e8f9]">
-                  {getFollowState(activeThread.userId) === "friends"
-                    ? "Friends"
-                    : getFollowState(activeThread.userId) === "following"
-                    ? "Following"
-                    : getFollowState(activeThread.userId) === "follow_back"
-                    ? "Follow Back"
-                    : "Follow"}
-                </span>
-              </button>
+              {!activeThread.blocked && !activeThread.blockedByPeer && (
+                <>
+                  <Link
+                    href={getUserProfileHref(activeThread.userId)}
+                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
+                  >
+                    <span>View {activeThread.name}&apos;s Profile</span>
+                    <span className="text-[11px] text-[#67e8f9]">&gt;</span>
+                  </Link>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleFollowToggle(activeThread.userId)}
+                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
+                  >
+                    <span>Friendship / Follow Connection</span>
+                    <span className="text-[11px] font-bold text-[#67e8f9]">
+                      {getFollowState(activeThread.userId) === "friends"
+                        ? "Friends (Unfollow)"
+                        : getFollowState(activeThread.userId) === "following"
+                        ? "Following (Unfollow)"
+                        : getFollowState(activeThread.userId) === "follow_back"
+                        ? "Follow Back"
+                        : "Follow"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTogglePauseChat(activeThread.userId)}
+                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
+                  >
+                    <span>
+                      {activeThread.paused ? "Resume chat" : "Pause chat"}
+                    </span>
+                    <span className="text-[11px] text-amber-300">
+                      {activeThread.paused ? "Paused" : "Active"}
+                    </span>
+                  </button>
+                </>
+              )}
 
               <Link
                 href="/settings"
@@ -4080,31 +4466,35 @@ export default function MessagesPage() {
                 <span className="text-[11px] text-amber-300">Report</span>
               </button>
 
-              <button
-                type="button"
-                onClick={handleToggleRestrictPeer}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
-              >
-                <span>
-                  {activeThread.restricted
-                    ? "Unrestrict messages"
-                    : "Restrict messages from this person"}
-                </span>
-                <span className="text-[11px] text-[#67e8f9]">
-                  {activeThread.restricted ? "Restricted" : "Off"}
-                </span>
-              </button>
+              {!activeThread.blocked && (
+                <button
+                  type="button"
+                  onClick={handleToggleRestrictPeer}
+                  className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
+                >
+                  <span>
+                    {activeThread.restricted
+                      ? "Unrestrict messages"
+                      : "Restrict messages from this person"}
+                  </span>
+                  <span className="text-[11px] text-[#67e8f9]">
+                    {activeThread.restricted ? "Restricted" : "Off"}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
-                onClick={handleToggleBlockPeer}
-                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-rose-300 hover:bg-[#050914]"
+                onClick={() => void handleToggleBlockPeer()}
+                className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-bold text-rose-300 hover:bg-[#050914]"
               >
                 <span>
-                  {activeThread.blocked ? "Unblock person" : "Block person"}
+                  {activeThread.blocked
+                    ? "Unblock person everywhere"
+                    : "Block person everywhere & disconnect"}
                 </span>
                 <span className="text-[11px]">
-                  {activeThread.blocked ? "Blocked" : "Block"}
+                  {activeThread.blocked ? "Unblock" : "Block"}
                 </span>
               </button>
 
@@ -4138,6 +4528,8 @@ export default function MessagesPage() {
           )}
 
           {activeThread &&
+            !activeThread.blocked &&
+            !activeThread.blockedByPeer &&
             activeRequest?.status === "pending" &&
             activeRequest.senderId === activeThread.userId && (
               <div className="mx-4 mt-2 shrink-0 space-y-2 rounded-2xl border border-[#06b6d4]/40 bg-[#0b1628] p-3 text-xs">
@@ -4612,7 +5004,9 @@ export default function MessagesPage() {
               recipientName={activeThread?.name || "User"}
               recipientCoords={activeThread?.coords ?? null}
               recipientAllowsDistance={Boolean(
-                activeThread?.allowsDistance && canPeerSeeMyDetails
+                activeThread?.allowsDistance &&
+                  canPeerSeeMyDetails &&
+                  !activeThread?.blocked
               )}
               disappearing24h={disappearing24hEnabled}
               peerTyping={peerIsTypingNow}
@@ -4631,26 +5025,27 @@ export default function MessagesPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4">
           <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-4 text-xs shadow-2xl">
             <h3 className="text-sm font-black text-white">
-              Block {blockPromptTarget.name}?
+              Block {blockPromptTarget.name} Everywhere?
             </h3>
             <p className="text-[11px] text-[#94a3b8]">
-              Choose whether to block only or block and permanently delete the
-              conversation and all attached files from Supabase.
+              Blocking will disconnect your follow/friend relationship, disable
+              calls and messages, and hide your activity from each other across
+              POJAX T-N until you unblock {blockPromptTarget.name}.
             </p>
             <div className="flex flex-col gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => handleApplyBlockDecision(false)}
+                onClick={() => void handleApplyBlockDecision(false)}
                 className="w-full rounded-xl border border-slate-700 bg-[#050914] py-2 font-bold text-white hover:border-[#06b6d4]"
               >
-                Block Only
+                Block Everywhere &amp; Disconnect
               </button>
               <button
                 type="button"
-                onClick={() => handleApplyBlockDecision(true)}
+                onClick={() => void handleApplyBlockDecision(true)}
                 className="w-full rounded-xl bg-rose-600 py-2 font-black text-white hover:bg-rose-500"
               >
-                Block &amp; Delete Conversation Forever
+                Block Everywhere &amp; Delete Conversation Forever
               </button>
               <button
                 type="button"
