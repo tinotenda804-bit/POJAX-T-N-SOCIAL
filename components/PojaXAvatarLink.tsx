@@ -4,17 +4,37 @@ import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 
-const avatarCache = new Map<
-  string,
-  { avatarUrl: string | null; fullName: string; username: string }
->();
+type CachedProfileEntry = {
+  avatarUrl: string | null;
+  fullName: string;
+  username: string;
+};
+
+const avatarCache: Record<string, CachedProfileEntry> = {};
 
 export function clearPojaXAvatarCache(userId?: string) {
   if (userId) {
-    avatarCache.delete(userId);
+    delete avatarCache[userId];
   } else {
-    avatarCache.clear();
+    for (const key of Object.keys(avatarCache)) {
+      delete avatarCache[key];
+    }
   }
+}
+
+function formatFallbackName(userId: string, name?: string, username?: string): string {
+  const cleanName = (name || "").trim();
+  if (
+    cleanName &&
+    cleanName.toLowerCase() !== "pojax user" &&
+    cleanName.toLowerCase() !== "pojax member" &&
+    cleanName.toLowerCase() !== "member"
+  ) {
+    return cleanName;
+  }
+  const cleanHandle = (username || "").trim().replace(/^@+/, "");
+  if (cleanHandle) return cleanHandle;
+  return `User ${userId.slice(0, 6)}`;
 }
 
 export default function PojaXAvatarLink({
@@ -37,67 +57,132 @@ export default function PojaXAvatarLink({
   onNavigate?: () => void;
 }) {
   const supabase = useMemo(() => createClient(), []);
-  const cached = avatarCache.get(userId);
+  const cached = userId ? avatarCache[userId] : undefined;
+
+  const initialAvatar =
+    typeof avatarUrl === "string" && avatarUrl.trim()
+      ? avatarUrl.trim()
+      : cached?.avatarUrl ?? null;
 
   const [resolvedAvatar, setResolvedAvatar] = useState<string | null>(
-    avatarUrl !== undefined ? avatarUrl : cached?.avatarUrl ?? null
+    initialAvatar
   );
+  const [imgFailed, setImgFailed] = useState(false);
   const [resolvedName, setResolvedName] = useState<string>(
-    name || cached?.fullName || "PojaX User"
+    cached?.fullName || formatFallbackName(userId, name, username)
   );
   const [resolvedUsername, setResolvedUsername] = useState<string>(
-    username || cached?.username || ""
+    (username || cached?.username || "").replace(/^@+/, "")
   );
 
   useEffect(() => {
-    if (avatarUrl !== undefined) {
-      setResolvedAvatar(avatarUrl);
+    setImgFailed(false);
+    if (typeof avatarUrl === "string" && avatarUrl.trim()) {
+      setResolvedAvatar(avatarUrl.trim());
+    } else if (avatarUrl === null && cached?.avatarUrl) {
+      setResolvedAvatar(cached.avatarUrl);
+    } else if (avatarUrl === null) {
+      setResolvedAvatar(null);
     }
+
     if (name) {
-      setResolvedName(name);
+      setResolvedName(formatFallbackName(userId, name, username));
     }
-    if (username) {
-      setResolvedUsername(username);
+    if (username !== undefined) {
+      setResolvedUsername(username.replace(/^@+/, ""));
     }
-  }, [avatarUrl, name, username]);
+  }, [userId, avatarUrl, name, username, cached?.avatarUrl]);
 
   useEffect(() => {
     let active = true;
     if (!userId) return;
-    if (avatarUrl !== undefined && name) return;
 
-    if (avatarCache.has(userId)) {
-      const hit = avatarCache.get(userId)!;
-      setResolvedAvatar(hit.avatarUrl);
-      if (!name) setResolvedName(hit.fullName);
-      if (!username) setResolvedUsername(hit.username);
+    const hasExplicitAvatar =
+      typeof avatarUrl === "string" && avatarUrl.trim().length > 0;
+    const hit = avatarCache[userId];
+
+    if (hasExplicitAvatar && name) {
+      avatarCache[userId] = {
+        avatarUrl: avatarUrl!.trim(),
+        fullName: formatFallbackName(userId, name, username),
+        username: (username || hit?.username || "").replace(/^@+/, ""),
+      };
       return;
     }
 
+    if (hit?.avatarUrl && !hasExplicitAvatar) {
+      setResolvedAvatar(hit.avatarUrl);
+      if (!name) setResolvedName(hit.fullName);
+      if (!username && hit.username) setResolvedUsername(hit.username);
+    }
+
     async function fetchLatestProfile() {
-      const { data } = await supabase
-        .from("profiles")
-        .select("full_name,username,avatar_url")
-        .eq("id", userId)
-        .maybeSingle();
+      const [privRes, pubRes, photoRes] = await Promise.all([
+        supabase
+          .from("profiles")
+          .select("full_name,username,avatar_url")
+          .eq("id", userId)
+          .maybeSingle(),
+        supabase
+          .from("member_public_profiles")
+          .select("display_name,full_name,username,avatar_url")
+          .eq("user_id", userId)
+          .maybeSingle(),
+        supabase
+          .from("profile_photos")
+          .select("image_url,avatar_crop_url,is_current_avatar,created_at")
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false })
+          .limit(5),
+      ]);
 
-      if (!active || !data) return;
+      if (!active) return;
 
-      const nextName = String(
-        data.full_name || name || `User ${userId.slice(0, 6)}`
-      );
-      const nextHandle = String(data.username || username || "");
-      const nextAvatar = (data.avatar_url as string | null) ?? null;
+      const priv = (privRes.data ?? {}) as Record<string, unknown>;
+      const pub = (pubRes.data ?? {}) as Record<string, unknown>;
+      const photos = (photoRes.data ?? []) as Record<string, unknown>[];
 
-      avatarCache.set(userId, {
+      let latestPhotoUrl: string | null = null;
+      for (const ph of photos) {
+        const candidateUrl = String(
+          ph.avatar_crop_url || ph.image_url || ""
+        ).trim();
+        if (!candidateUrl) continue;
+        if (Boolean(ph.is_current_avatar) || !latestPhotoUrl) {
+          latestPhotoUrl = candidateUrl;
+        }
+      }
+
+      const nextAvatar =
+        (typeof priv.avatar_url === "string" && priv.avatar_url.trim()) ||
+        (typeof pub.avatar_url === "string" && pub.avatar_url.trim()) ||
+        latestPhotoUrl ||
+        (hasExplicitAvatar ? avatarUrl!.trim() : null);
+
+      const rawName = String(
+        priv.full_name ||
+          pub.display_name ||
+          pub.full_name ||
+          name ||
+          ""
+      ).trim();
+
+      const nextHandle = String(
+        priv.username || pub.username || username || ""
+      ).replace(/^@+/, "");
+
+      const nextName = formatFallbackName(userId, rawName, nextHandle);
+
+      avatarCache[userId] = {
         avatarUrl: nextAvatar,
         fullName: nextName,
         username: nextHandle,
-      });
+      };
 
+      setImgFailed(false);
       setResolvedAvatar(nextAvatar);
       if (!name) setResolvedName(nextName);
-      if (!username) setResolvedUsername(nextHandle);
+      if (!username && nextHandle) setResolvedUsername(nextHandle);
     }
 
     void fetchLatestProfile();
@@ -108,6 +193,7 @@ export default function PojaXAvatarLink({
   }, [userId, avatarUrl, name, username, supabase]);
 
   const profileHref = `/profile/${encodeURIComponent(userId)}`;
+  const showImage = Boolean(resolvedAvatar) && !imgFailed;
 
   return (
     <Link
@@ -118,10 +204,11 @@ export default function PojaXAvatarLink({
       <span
         className={`relative inline-flex shrink-0 overflow-hidden rounded-full border border-slate-700 bg-slate-800 ${sizeClass}`}
       >
-        {resolvedAvatar ? (
+        {showImage ? (
           <img
-            src={resolvedAvatar}
+            src={resolvedAvatar!}
             alt={resolvedName}
+            onError={() => setImgFailed(true)}
             className="h-full w-full object-cover"
           />
         ) : (

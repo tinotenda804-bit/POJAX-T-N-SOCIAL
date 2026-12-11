@@ -43,6 +43,33 @@ function pickNameFromSources(params: {
   return `Account ${id.slice(0, 6)}`;
 }
 
+async function fetchLatestProfilePhotoAvatars(
+  supabase: ReturnType<typeof createClient>,
+  userIds: string[]
+): Promise<Record<string, string>> {
+  const result: Record<string, string> = {};
+  const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return result;
+
+  const { data: photoRows } = await supabase
+    .from("profile_photos")
+    .select("user_id,image_url,avatar_crop_url,is_current_avatar,created_at")
+    .in("user_id", uniqueIds)
+    .order("created_at", { ascending: false });
+
+  for (const row of (photoRows ?? []) as Record<string, unknown>[]) {
+    const uid = String(row.user_id || "").trim();
+    if (!uid) continue;
+    const url = String(row.avatar_crop_url || row.image_url || "").trim();
+    if (!url) continue;
+    if (Boolean(row.is_current_avatar) || !result[uid]) {
+      result[uid] = url;
+    }
+  }
+
+  return result;
+}
+
 export async function fetchAuthenticatedDashboardUser(): Promise<DashboardUserProfile | null> {
   const supabase = createClient();
   const { data: authData, error: authError } = await supabase.auth.getUser();
@@ -53,13 +80,14 @@ export async function fetchAuthenticatedDashboardUser(): Promise<DashboardUserPr
 
   const authUser = authData.user;
 
-  const [privRes, pubRes] = await Promise.all([
+  const [privRes, pubRes, photoAvatars] = await Promise.all([
     supabase.from("profiles").select("*").eq("id", authUser.id).maybeSingle(),
     supabase
       .from("member_public_profiles")
       .select("*")
       .eq("user_id", authUser.id)
       .maybeSingle(),
+    fetchLatestProfilePhotoAvatars(supabase, [authUser.id]),
   ]);
 
   const priv = (privRes.data ?? {}) as Record<string, unknown>;
@@ -80,6 +108,12 @@ export async function fetchAuthenticatedDashboardUser(): Promise<DashboardUserPr
     email: authUser.email,
   });
 
+  const rawAvatar =
+    (typeof priv.avatar_url === "string" && priv.avatar_url.trim()) ||
+    (typeof pub.avatar_url === "string" && pub.avatar_url.trim()) ||
+    photoAvatars[authUser.id] ||
+    null;
+
   return {
     id: authUser.id,
     email: authUser.email ?? "",
@@ -88,10 +122,7 @@ export async function fetchAuthenticatedDashboardUser(): Promise<DashboardUserPr
       typeof (priv.username ?? pub.username) === "string"
         ? String(priv.username ?? pub.username)
         : null,
-    avatarUrl:
-      typeof (priv.avatar_url ?? pub.avatar_url) === "string"
-        ? String(priv.avatar_url ?? pub.avatar_url)
-        : null,
+    avatarUrl: rawAvatar,
     country: typeof priv.country === "string" ? priv.country : null,
     currentLocation:
       typeof priv.current_location === "string" ? priv.current_location : null,
@@ -121,24 +152,45 @@ export async function fetchSuggestedMembers(
 ): Promise<SuggestedMemberItem[]> {
   const supabase = createClient();
 
-  const [{ data: members }, { data: followingRows }] = await Promise.all([
-    supabase
-      .from("member_public_profiles")
-      .select("*")
-      .neq("user_id", currentUserId)
-      .limit(6),
-    supabase
-      .from("member_follows")
-      .select("following_id")
-      .eq("follower_id", currentUserId),
-  ]);
+  const [{ data: members }, { data: memberFollowRows }, { data: userFollowRows }] =
+    await Promise.all([
+      supabase
+        .from("member_public_profiles")
+        .select("*")
+        .neq("user_id", currentUserId)
+        .limit(6),
+      supabase
+        .from("member_follows")
+        .select("followed_id,status")
+        .eq("follower_id", currentUserId),
+      supabase
+        .from("user_follows")
+        .select("following_id")
+        .eq("follower_id", currentUserId),
+    ]);
 
   if (!members || members.length === 0) {
     return [];
   }
 
-  const followingSet = new Set(
-    (followingRows ?? []).map((row) => row.following_id)
+  const followingSet = new Set<string>([
+    ...(memberFollowRows ?? [])
+      .filter(
+        (row) =>
+          String(row.status || "accepted") !== "declined" &&
+          String(row.status || "accepted") !== "blocked"
+      )
+      .map((row) => String(row.followed_id || "").trim()),
+    ...(userFollowRows ?? []).map((row) => String(row.following_id || "").trim()),
+  ]);
+
+  const candidateIds = (members as Record<string, unknown>[])
+    .map((m) => String(m.user_id || m.id || "").trim())
+    .filter(Boolean);
+
+  const photoAvatars = await fetchLatestProfilePhotoAvatars(
+    supabase,
+    candidateIds
   );
 
   return (members as Record<string, unknown>[]).map((member) => {
@@ -153,13 +205,17 @@ export async function fetchSuggestedMembers(
       username: member.username as string | undefined,
     });
 
+    const avatarUrl =
+      (typeof member.avatar_url === "string" && member.avatar_url.trim()) ||
+      photoAvatars[uid] ||
+      null;
+
     return {
       id: uid,
       displayName: name,
       username:
         typeof member.username === "string" ? member.username : null,
-      avatarUrl:
-        typeof member.avatar_url === "string" ? member.avatar_url : null,
+      avatarUrl,
       subtitle: name,
       isFollowing: followingSet.has(uid),
     };
@@ -194,19 +250,39 @@ export async function toggleFollowMember(
   const supabase = createClient();
 
   if (currentlyFollowing) {
-    const { error } = await supabase
-      .from("member_follows")
-      .delete()
-      .eq("follower_id", currentUserId)
-      .eq("following_id", targetUserId);
+    const [resA, resB] = await Promise.all([
+      supabase
+        .from("member_follows")
+        .delete()
+        .eq("follower_id", currentUserId)
+        .eq("followed_id", targetUserId),
+      supabase
+        .from("user_follows")
+        .delete()
+        .eq("follower_id", currentUserId)
+        .eq("following_id", targetUserId),
+    ]);
 
-    return !error;
+    return !resA.error || !resB.error;
   }
 
-  const { error } = await supabase.from("member_follows").insert({
-    follower_id: currentUserId,
-    following_id: targetUserId,
-  });
+  const [resA, resB] = await Promise.all([
+    supabase.from("member_follows").upsert(
+      {
+        follower_id: currentUserId,
+        followed_id: targetUserId,
+        status: "accepted",
+      },
+      { onConflict: "follower_id,followed_id" }
+    ),
+    supabase.from("user_follows").upsert(
+      {
+        follower_id: currentUserId,
+        following_id: targetUserId,
+      },
+      { onConflict: "follower_id,following_id", ignoreDuplicates: true }
+    ),
+  ]);
 
-  return !error;
+  return !resA.error || !resB.error;
 }

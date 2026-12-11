@@ -389,8 +389,8 @@ export default function SeeMiBoard({
 
   const [statuses, setStatuses] = useState<SeeMiStatusItem[]>([]);
   const [connections, setConnections] = useState<ConnectionUser[]>([]);
-  const [mutualIds, setMutualIds] = useState<Set<string>>(() => new Set());
-  const [followerIds, setFollowerIds] = useState<Set<string>>(() => new Set());
+  const [, setMutualIds] = useState<Set<string>>(() => new Set());
+  const [, setFollowerIds] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
 
   const [localViewedIds, setLocalViewedIds] = useState<Set<string>>(
@@ -398,7 +398,6 @@ export default function SeeMiBoard({
   );
   const recordedThisSessionRef = useRef<Set<string>>(new Set());
 
-  // Viewer state
   const [viewerAuthorId, setViewerAuthorId] = useState<string | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
   const [holdingToPause, setHoldingToPause] = useState(false);
@@ -412,19 +411,16 @@ export default function SeeMiBoard({
   const [replyText, setReplyText] = useState("");
   const [actionBanner, setActionBanner] = useState("");
 
-  // Viewer media & audio elements
   const viewerVideoRef = useRef<HTMLVideoElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const photoMusicTimerRef = useRef<number | null>(null);
 
-  // Composer preview elements & playhead positions
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewMp3Ref = useRef<HTMLAudioElement | null>(null);
   const [previewVideoSec, setPreviewVideoSec] = useState(0);
   const [previewMp3Sec, setPreviewMp3Sec] = useState(0);
 
-  // Create SEE MI state
   const [createOpen, setCreateOpen] = useState(false);
   const [mediaType, setMediaType] = useState<SeeMiMediaType>("text");
   const [textContent, setTextContent] = useState("");
@@ -432,7 +428,6 @@ export default function SeeMiBoard({
   const [file, setFile] = useState<File | null>(null);
   const [mediaPreviewUrl, setMediaPreviewUrl] = useState<string | null>(null);
 
-  // Photo & Video editing controls + 60s max trim + mute
   const [rotationDeg, setRotationDeg] = useState<number>(0);
   const [cropPreset, setCropPreset] = useState<CropPreset>("original");
   const [filterId, setFilterId] = useState<FilterPresetId>("none");
@@ -441,21 +436,18 @@ export default function SeeMiBoard({
   const [videoTrimEnd, setVideoTrimEnd] = useState<number>(MAX_DURATION_SECONDS);
   const [muteVideoSound, setMuteVideoSound] = useState<boolean>(false);
 
-  // Local MP3 music (MP3 only, max 60s + WhatsApp trim)
   const [mp3File, setMp3File] = useState<File | null>(null);
   const [mp3PreviewUrl, setMp3PreviewUrl] = useState<string | null>(null);
   const [mp3DurationSec, setMp3DurationSec] = useState<number>(0);
   const [mp3TrimStart, setMp3TrimStart] = useState<number>(0);
   const [mp3TrimEnd, setMp3TrimEnd] = useState<number>(MAX_DURATION_SECONDS);
 
-  // Voice over recording
   const [recordingVoice, setRecordingVoice] = useState(false);
   const [voiceBlob, setVoiceBlob] = useState<Blob | null>(null);
   const [voicePreviewUrl, setVoicePreviewUrl] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const voiceChunksRef = useRef<Blob[]>([]);
 
-  // Privacy, share & download permissions
   const [privacyMode, setPrivacyMode] =
     useState<SeeMiPrivacyMode>("everyone");
   const [allowSharing, setAllowSharing] = useState<boolean>(true);
@@ -832,7 +824,7 @@ export default function SeeMiBoard({
         ])
       );
 
-      const [privRes, pubRes] = await Promise.all([
+      const [privRes, pubRes, photosRes] = await Promise.all([
         allProfileIds.length > 0
           ? supabase.from("profiles").select("*").in("id", allProfileIds)
           : Promise.resolve({ data: [] }),
@@ -842,7 +834,27 @@ export default function SeeMiBoard({
               .select("*")
               .in("user_id", allProfileIds)
           : Promise.resolve({ data: [] }),
+        allProfileIds.length > 0
+          ? supabase
+              .from("profile_photos")
+              .select(
+                "user_id,image_url,avatar_crop_url,is_current_avatar,created_at"
+              )
+              .in("user_id", allProfileIds)
+              .order("created_at", { ascending: false })
+          : Promise.resolve({ data: [] }),
       ]);
+
+      const photoAvatarMap = new Map<string, string>();
+      for (const ph of (photosRes.data ?? []) as Record<string, unknown>[]) {
+        const uid = String(ph.user_id || "").trim();
+        if (!uid) continue;
+        const url = String(ph.avatar_crop_url || ph.image_url || "").trim();
+        if (!url) continue;
+        if (Boolean(ph.is_current_avatar) || !photoAvatarMap.has(uid)) {
+          photoAvatarMap.set(uid, url);
+        }
+      }
 
       const profileLookup = new Map<
         string,
@@ -859,7 +871,10 @@ export default function SeeMiBoard({
               | undefined,
             id
           ),
-          avatar: (row.avatar_url as string | null) ?? null,
+          avatar:
+            (typeof row.avatar_url === "string" && row.avatar_url.trim()) ||
+            photoAvatarMap.get(id) ||
+            null,
           isPrivate: Boolean(row.is_private ?? row.private_account ?? false),
         });
       }
@@ -875,11 +890,25 @@ export default function SeeMiBoard({
               | undefined,
             id
           ),
-          avatar: (row.avatar_url as string | null) ?? existing?.avatar ?? null,
+          avatar:
+            (typeof row.avatar_url === "string" && row.avatar_url.trim()) ||
+            existing?.avatar ||
+            photoAvatarMap.get(id) ||
+            null,
           isPrivate: Boolean(
             row.is_private ?? row.private_account ?? existing?.isPrivate ?? false
           ),
         });
+      }
+
+      for (const id of allProfileIds) {
+        if (!profileLookup.has(id) && photoAvatarMap.has(id)) {
+          profileLookup.set(id, {
+            name: cleanDisplayName(null, id),
+            avatar: photoAvatarMap.get(id) || null,
+            isPrivate: false,
+          });
+        }
       }
 
       setConnections(
@@ -890,7 +919,7 @@ export default function SeeMiBoard({
             return {
               userId: id,
               name: info?.name || cleanDisplayName(null, id),
-              avatar: info?.avatar || null,
+              avatar: info?.avatar || photoAvatarMap.get(id) || null,
               isPrivate: Boolean(info?.isPrivate),
             };
           })
@@ -1006,8 +1035,8 @@ export default function SeeMiBoard({
               : pInfo?.name || cleanDisplayName(null, ownerId),
           author_avatar:
             ownerId === userId
-              ? myAvatar || pInfo?.avatar || null
-              : pInfo?.avatar || null,
+              ? myAvatar || pInfo?.avatar || photoAvatarMap.get(ownerId) || null
+              : pInfo?.avatar || photoAvatarMap.get(ownerId) || null,
           is_private_account: Boolean(pInfo?.isPrivate),
           viewed_by_me:
             ownerId === userId
@@ -1745,7 +1774,6 @@ export default function SeeMiBoard({
         </div>
       </div>
 
-      {/* Horizontal Circular Bubbles */}
       <div className="flex items-start gap-3.5 overflow-x-auto pb-1">
         <div className="flex w-16 shrink-0 flex-col items-center">
           <div className="relative">
@@ -1834,7 +1862,6 @@ export default function SeeMiBoard({
         )}
       </div>
 
-      {/* Viewer Modal */}
       {currentSlide && activeAuthorGroup && (
         <div
           onContextMenu={(e) => {
@@ -1843,7 +1870,6 @@ export default function SeeMiBoard({
           className="fixed inset-0 z-50 flex flex-col justify-between bg-black/95 p-4 text-white select-none"
         >
           <div>
-            {/* Segmented status count bars */}
             <div className="mb-2 flex items-center gap-1.5">
               {activeAuthorGroup.items.map((st, idx) => (
                 <div
@@ -1889,7 +1915,6 @@ export default function SeeMiBoard({
                   </ProfileLink>
                 </div>
 
-                {/* Music file name in top-left position: transparent bg with thin outline border */}
                 {currentSlide.music_name && (
                   <div className="inline-flex w-fit max-w-[240px] items-center gap-1.5 rounded-lg border border-white/45 bg-transparent px-2.5 py-1 text-[11px] font-medium text-white">
                     <span>🎵</span>
@@ -1898,7 +1923,6 @@ export default function SeeMiBoard({
                 )}
               </div>
 
-              {/* Top-right Sound On/Off button + 3 upright dots + Close */}
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -1986,7 +2010,6 @@ export default function SeeMiBoard({
             </div>
           </div>
 
-          {/* Center Media Stage — hold down to pause, release to play (no Pause button) */}
           <div
             onPointerDown={handleHoldStart}
             onPointerUp={handleHoldEnd}
@@ -2057,7 +2080,6 @@ export default function SeeMiBoard({
             )}
           </div>
 
-          {/* Bottom Controls */}
           <div className="space-y-2.5">
             {activeAuthorGroup.items.length > 1 && (
               <div className="flex items-center justify-between text-xs text-slate-300">
@@ -2148,7 +2170,6 @@ export default function SeeMiBoard({
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
       {confirmDeleteItem && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 text-white">
           <div className="w-full max-w-xs rounded-2xl border border-slate-700 bg-[#111827] p-5 text-center shadow-2xl">
@@ -2182,7 +2203,6 @@ export default function SeeMiBoard({
         </div>
       )}
 
-      {/* Create SEE MI Modal */}
       {createOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 text-white">
           <form
@@ -2377,7 +2397,6 @@ export default function SeeMiBoard({
               </div>
             )}
 
-            {/* Local MP3 Music (MP3 only, max 60s + WhatsApp trim) & Voice Over */}
             <div className="mt-4 space-y-2.5 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
               <div>
                 <label className="block text-xs font-bold text-slate-200">
@@ -2459,7 +2478,6 @@ export default function SeeMiBoard({
               </div>
             </div>
 
-            {/* Privacy Options + Share & Download Controls */}
             <div className="mt-4">
               <label className="block text-xs font-bold text-slate-200">
                 Who can see this SEE MI

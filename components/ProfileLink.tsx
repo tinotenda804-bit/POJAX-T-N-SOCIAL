@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 
 type ProfileLinkProps = {
@@ -32,12 +32,21 @@ export default function ProfileLink({
   onNavigate,
   children,
 }: ProfileLinkProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl, userId]);
+
   const safeName = name?.trim() || `User ${userId.slice(0, 6)}`;
   const initial = safeName.charAt(0).toUpperCase();
+  const cleanUrl =
+    typeof avatarUrl === "string" && avatarUrl.trim() ? avatarUrl.trim() : null;
+  const showImage = Boolean(cleanUrl) && !imgFailed;
 
   return (
     <Link
-      href={`/profile/${userId}`}
+      href={`/profile/${encodeURIComponent(userId)}`}
       onClick={onNavigate}
       className={`group inline-flex min-w-0 items-center gap-2 text-left ${className}`}
     >
@@ -45,10 +54,11 @@ export default function ProfileLink({
         <span
           className={`flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-slate-800 text-xs font-bold text-white ${avatarSizeClass} ${ringClass}`}
         >
-          {avatarUrl ? (
+          {showImage ? (
             <img
-              src={avatarUrl}
+              src={cleanUrl!}
               alt={safeName}
+              onError={() => setImgFailed(true)}
               className="h-full w-full object-cover"
             />
           ) : (

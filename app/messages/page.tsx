@@ -19,6 +19,7 @@ import {
   getUserProfileHref,
   resolveAllowedMentionUserIds,
 } from "@/lib/mentions-and-profiles";
+import { POJAX_SYNC_EVENT } from "@/lib/pojaxFollow";
 
 type UserThread = {
   userId: string;
@@ -775,6 +776,83 @@ export default function MessagesPage() {
     null
   );
 
+  const fetchAvatarsMap = useCallback(
+    async (userIds: string[]) => {
+      const result = new Map<string, string | null>();
+      if (userIds.length === 0) return result;
+
+      const [{ data: pubRows }, { data: privRows }, { data: photoRows }] =
+        await Promise.all([
+          supabase
+            .from("member_public_profiles")
+            .select("*")
+            .in("user_id", userIds),
+          supabase.from("profiles").select("*").in("id", userIds),
+          supabase
+            .from("profile_photos")
+            .select(
+              "user_id,image_url,avatar_crop_url,is_current_avatar,created_at"
+            )
+            .in("user_id", userIds)
+            .order("created_at", { ascending: false }),
+        ]);
+
+      const photoByUser = new Map<string, string>();
+      for (const row of photoRows || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.user_id || "").trim();
+        if (!uid) continue;
+        const candidate = String(
+          r.avatar_crop_url || r.image_url || ""
+        ).trim();
+        if (!candidate) continue;
+        if (Boolean(r.is_current_avatar) || !photoByUser.has(uid)) {
+          photoByUser.set(uid, candidate);
+        }
+      }
+
+      const privAvatarByUser = new Map<string, string>();
+      for (const row of privRows || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.id || r.user_id || "").trim();
+        if (!uid) continue;
+        const av =
+          typeof r.avatar_url === "string" && r.avatar_url.trim()
+            ? r.avatar_url.trim()
+            : "";
+        if (av && !privAvatarByUser.has(uid)) {
+          privAvatarByUser.set(uid, av);
+        }
+      }
+
+      const pubAvatarByUser = new Map<string, string>();
+      for (const row of pubRows || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.user_id || r.id || "").trim();
+        if (!uid) continue;
+        const av =
+          typeof r.avatar_url === "string" && r.avatar_url.trim()
+            ? r.avatar_url.trim()
+            : "";
+        if (av && !pubAvatarByUser.has(uid)) {
+          pubAvatarByUser.set(uid, av);
+        }
+      }
+
+      for (const uid of userIds) {
+        const resolved =
+          pubAvatarByUser.get(uid) ||
+          privAvatarByUser.get(uid) ||
+          photoByUser.get(uid) ||
+          null;
+        result.set(uid, resolved);
+      }
+
+      return result;
+    },
+    [supabase]
+  );
+
   const purgeExpired24hMessages = useCallback(
     async (items: PersistedChatMessage[], authedId: string | null) => {
       if (!authedId) return items;
@@ -1012,12 +1090,20 @@ export default function MessagesPage() {
             parseTimestampMs(row.updated_at) ||
             Date.now();
           const freshEnough = Date.now() - seenAt <= ONLINE_WINDOW_MS;
+          const nextAvatar =
+            typeof row.avatar_url === "string" && row.avatar_url.trim()
+              ? row.avatar_url.trim()
+              : undefined;
 
           setThreads((prev) =>
             prev.map((t) =>
               t.userId === uid
                 ? {
                     ...t,
+                    avatarUrl:
+                      nextAvatar !== undefined && !t.blocked && !t.blockedByPeer
+                        ? nextAvatar
+                        : t.avatarUrl,
                     isOnline: dbOnline && freshEnough,
                     lastLoginAt: Math.max(t.lastLoginAt, seenAt),
                   }
@@ -1049,6 +1135,68 @@ export default function MessagesPage() {
       void supabase.removeChannel(presenceChannel);
     };
   }, [supabase, currentUserId, activeStatusEnabled]);
+
+  useEffect(() => {
+    if (threads.length === 0) return;
+
+    const refreshAvatars = async (targetIds?: string[]) => {
+      const ids =
+        targetIds && targetIds.length > 0
+          ? targetIds
+          : threads.map((t) => t.userId);
+      const avatarMap = await fetchAvatarsMap(ids);
+
+      setThreads((prev) =>
+        prev.map((t) => {
+          if (t.blocked || t.blockedByPeer) return t;
+          if (!avatarMap.has(t.userId)) return t;
+          const freshAvatar = avatarMap.get(t.userId) ?? t.avatarUrl;
+          return { ...t, avatarUrl: freshAvatar };
+        })
+      );
+    };
+
+    const handleSync = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ actorId?: string; targetUserId?: string }>
+      ).detail;
+      const changed = [detail?.actorId, detail?.targetUserId].filter(
+        (id): id is string => Boolean(id)
+      );
+      void refreshAvatars(changed);
+    };
+
+    window.addEventListener(POJAX_SYNC_EVENT, handleSync);
+
+    const photoChannel = supabase
+      .channel("pojax-messages-avatar-sync")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "profile_photos" },
+        (payload) => {
+          const row = (payload.new || payload.old) as { user_id?: string };
+          if (row?.user_id) {
+            void refreshAvatars([row.user_id]);
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "profiles" },
+        (payload) => {
+          const row = (payload.new || payload.old) as { id?: string };
+          if (row?.id) {
+            void refreshAvatars([row.id]);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      window.removeEventListener(POJAX_SYNC_EVENT, handleSync);
+      void supabase.removeChannel(photoChannel);
+    };
+  }, [threads, fetchAvatarsMap, supabase]);
 
   const loadGroupsData = useCallback(
     async (
@@ -1227,7 +1375,6 @@ export default function MessagesPage() {
         const nextFollowers = new Set<string>();
 
         if (authedId) {
-          // Load universal database blocks
           const { data: blockRows } = await supabase
             .from("user_blocks")
             .select("blocker_id, blocked_id")
@@ -1332,14 +1479,48 @@ export default function MessagesPage() {
           }
         }
 
-        const { data: profileRows, error: profErr } = await supabase
-          .from("member_public_profiles")
-          .select("*")
-          .limit(100);
+        const [
+          { data: profileRows, error: profErr },
+          { data: privateProfileRows },
+          { data: profilePhotoRows },
+        ] = await Promise.all([
+          supabase.from("member_public_profiles").select("*").limit(100),
+          supabase.from("profiles").select("*").limit(100),
+          supabase
+            .from("profile_photos")
+            .select(
+              "user_id,image_url,avatar_crop_url,is_current_avatar,created_at"
+            )
+            .order("created_at", { ascending: false })
+            .limit(300),
+        ]);
 
         if (!active || profErr) {
           setLoadingUsers(false);
           return;
+        }
+
+        const photoByUser = new Map<string, string>();
+        for (const pRow of profilePhotoRows || []) {
+          const pr = pRow as Record<string, unknown>;
+          const uid = String(pr.user_id || "").trim();
+          if (!uid) continue;
+          const candidate = String(
+            pr.avatar_crop_url || pr.image_url || ""
+          ).trim();
+          if (!candidate) continue;
+          if (Boolean(pr.is_current_avatar) || !photoByUser.has(uid)) {
+            photoByUser.set(uid, candidate);
+          }
+        }
+
+        const privByUser = new Map<string, Record<string, unknown>>();
+        for (const row of privateProfileRows || []) {
+          const pr = row as Record<string, unknown>;
+          const uid = String(pr.id || pr.user_id || "").trim();
+          if (uid && !privByUser.has(uid)) {
+            privByUser.set(uid, pr);
+          }
         }
 
         const baseNow = Date.now();
@@ -1354,17 +1535,26 @@ export default function MessagesPage() {
           const uid = String(r.user_id || r.id || "").trim();
           if (!uid) continue;
 
+          const priv = privByUser.get(uid) ?? {};
           const isPrivate = Boolean(r.is_private);
-          const rawUsername = String(r.username || "")
+          const rawUsername = String(r.username || priv.username || "")
             .trim()
             .replace(/^@+/, "");
           const realName = String(
-            r.full_name || r.display_name || r.name || rawUsername || "User"
+            r.full_name ||
+              r.display_name ||
+              r.name ||
+              priv.full_name ||
+              priv.display_name ||
+              rawUsername ||
+              "User"
           ).trim();
+
           const rawAvatar =
-            typeof r.avatar_url === "string" && r.avatar_url.trim()
-              ? r.avatar_url.trim()
-              : null;
+            (typeof r.avatar_url === "string" && r.avatar_url.trim()) ||
+            (typeof priv.avatar_url === "string" && priv.avatar_url.trim()) ||
+            photoByUser.get(uid) ||
+            null;
 
           profileLookup.set(uid, {
             name: isPrivate ? "Private Account" : realName,
@@ -1373,7 +1563,7 @@ export default function MessagesPage() {
               : rawUsername
               ? `@${rawUsername}`
               : "@user",
-            avatarUrl: isPrivate ? null : rawAvatar,
+            avatarUrl: rawAvatar,
           });
 
           if (uid === authedId) continue;
@@ -1401,7 +1591,7 @@ export default function MessagesPage() {
               : rawUsername
               ? `@${rawUsername}`
               : "@user",
-            avatarUrl: disconnected || isPrivate ? null : rawAvatar,
+            avatarUrl: disconnected ? null : rawAvatar,
             isPrivate,
             messagePrivacy: parsePrivacyMode(r.message_privacy),
             isOnline:
@@ -3100,7 +3290,6 @@ export default function MessagesPage() {
     setChatNotice("Message reported to POJAX T-N safety.");
   }
 
-  // Universal Platform Block: disconnects follows in both directions, persists in DB & localStorage
   async function handleApplyBlockDecision(alsoDeleteConversation: boolean) {
     if (!blockPromptTarget || !currentUserId) return;
     const { userId: targetPeerId, name: targetName } = blockPromptTarget;
@@ -3350,6 +3539,11 @@ export default function MessagesPage() {
     );
   }
 
+  const currentGroup: ChatGroupItem | null = activeGroup;
+  const currentThread: UserThread | null = activeThread;
+  const currentRequest: ChatRequestState | undefined = activeRequest;
+  const currentBlockTarget: BlockPromptTarget = blockPromptTarget;
+
   return (
     <main
       style={{ backgroundColor: appearance.bgColor }}
@@ -3359,10 +3553,12 @@ export default function MessagesPage() {
         supabase={supabase}
         currentUserId={currentUserId}
         currentUserName={currentUserName}
-        peerId={callPeerThread?.userId || null}
-        peerName={callPeerThread?.name || "User"}
+        peerId={callPeerThread ? callPeerThread.userId : null}
+        peerName={callPeerThread ? callPeerThread.name : "User"}
         peerAvatarUrl={
-          callPeerThread && canPeerSeeMyPrivateInfoAndStatus(callPeerThread.userId)
+          callPeerThread &&
+          !callPeerThread.blocked &&
+          !callPeerThread.blockedByPeer
             ? callPeerThread.avatarUrl
             : null
         }
@@ -3379,7 +3575,7 @@ export default function MessagesPage() {
         }}
       />
 
-      {groupChatOpen && activeGroup ? (
+      {groupChatOpen && currentGroup ? (
         <div className="fixed inset-0 mx-auto flex max-w-2xl flex-col overflow-hidden">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-[#0b1628] px-3 py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -3394,20 +3590,21 @@ export default function MessagesPage() {
                 &lt;
               </button>
               <AvatarCircle
-                name={activeGroup.name}
-                avatarUrl={activeGroup.avatarUrl}
+                name={currentGroup.name}
+                avatarUrl={currentGroup.avatarUrl}
                 sizeClassName="h-9 w-9"
               />
               <div className="min-w-0">
                 <p className="truncate text-xs font-black text-white">
-                  {activeGroup.name}
+                  {currentGroup.name}
                 </p>
                 <p className="truncate text-[10px] text-[#94a3b8]">
                   {
-                    activeGroup.members.filter((m) => m.status === "active")
+                    currentGroup.members.filter((m) => m.status === "active")
                       .length
                   }{" "}
-                  members • {activeGroup.myRole === "admin" ? "Admin" : "Member"}
+                  members •{" "}
+                  {currentGroup.myRole === "admin" ? "Admin" : "Member"}
                 </p>
               </div>
             </div>
@@ -3432,19 +3629,19 @@ export default function MessagesPage() {
             </div>
           </div>
 
-          {activeGroup.myStatus === "invited" ? (
+          {currentGroup.myStatus === "invited" ? (
             <div className="m-4 space-y-3 rounded-2xl border border-[#06b6d4]/40 bg-[#0b1628] p-4 text-xs">
               <p className="text-sm font-black text-white">
-                Group Invite: {activeGroup.name}
+                Group Invite: {currentGroup.name}
               </p>
-              {activeGroup.description && (
-                <p className="text-[#94a3b8]">{activeGroup.description}</p>
+              {currentGroup.description && (
+                <p className="text-[#94a3b8]">{currentGroup.description}</p>
               )}
               <div className="flex gap-2">
                 <button
                   type="button"
                   onClick={() =>
-                    void handleRespondGroupInvite(activeGroup.id, true)
+                    void handleRespondGroupInvite(currentGroup.id, true)
                   }
                   className="rounded-xl bg-[#06b6d4] px-4 py-2 text-xs font-black text-[#050914]"
                 >
@@ -3453,7 +3650,7 @@ export default function MessagesPage() {
                 <button
                   type="button"
                   onClick={() =>
-                    void handleRespondGroupInvite(activeGroup.id, false)
+                    void handleRespondGroupInvite(currentGroup.id, false)
                   }
                   className="rounded-xl border border-slate-700 bg-[#050914] px-4 py-2 text-xs font-bold text-slate-300"
                 >
@@ -3466,7 +3663,7 @@ export default function MessagesPage() {
               <p className="font-black text-white">
                 Group Members (Visible to Everyone)
               </p>
-              {activeGroup.members.map((m) => (
+              {currentGroup.members.map((m) => (
                 <div
                   key={m.userId}
                   className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b1628] px-3 py-2"
@@ -3497,7 +3694,7 @@ export default function MessagesPage() {
                     </div>
                   </div>
 
-                  {activeGroup.myRole === "admin" &&
+                  {currentGroup.myRole === "admin" &&
                     m.userId !== currentUserId && (
                       <div className="flex items-center gap-1.5">
                         {m.role !== "admin" && (
@@ -3537,29 +3734,29 @@ export default function MessagesPage() {
                 </p>
                 <p className="break-all rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 font-mono text-[11px] text-[#67e8f9]">
                   {typeof window !== "undefined"
-                    ? `${window.location.origin}/messages?join=${activeGroup.inviteCode}`
-                    : `/messages?join=${activeGroup.inviteCode}`}
+                    ? `${window.location.origin}/messages?join=${currentGroup.inviteCode}`
+                    : `/messages?join=${currentGroup.inviteCode}`}
                 </p>
                 <div className="flex items-center gap-3 pt-1">
                   <img
                     src={`https://api.qrserver.com/v1/create-qr-code/?size=140x140&data=${encodeURIComponent(
                       typeof window !== "undefined"
-                        ? `${window.location.origin}/messages?join=${activeGroup.inviteCode}`
-                        : activeGroup.inviteCode
+                        ? `${window.location.origin}/messages?join=${currentGroup.inviteCode}`
+                        : currentGroup.inviteCode
                     )}`}
                     alt="Group QR code"
                     className="h-28 w-28 rounded-xl border border-slate-700 bg-white p-1"
                   />
                   <div className="space-y-1.5 text-[11px] text-[#94a3b8]">
                     <p className="font-bold text-white">
-                      Code: {activeGroup.inviteCode}
+                      Code: {currentGroup.inviteCode}
                     </p>
                     <p>Scan with camera or share link to join right away.</p>
                   </div>
                 </div>
               </div>
 
-              {activeGroup.myRole === "admin" && (
+              {currentGroup.myRole === "admin" && (
                 <form
                   onSubmit={(e) => void handleInviteFriendToGroup(e)}
                   className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5"
@@ -3594,14 +3791,14 @@ export default function MessagesPage() {
             <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
               <div className="space-y-2 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
                 <p className="font-black text-white">
-                  {activeGroup.name} — Group Details
+                  {currentGroup.name} — Group Details
                 </p>
                 <p className="text-[#94a3b8]">
-                  {activeGroup.description || "No group description."}
+                  {currentGroup.description || "No group description."}
                 </p>
               </div>
 
-              {activeGroup.myRole === "admin" ? (
+              {currentGroup.myRole === "admin" ? (
                 <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-[#0b1628] p-3.5">
                   <p className="font-black text-[#67e8f9]">
                     Admin-Only Settings
@@ -3617,7 +3814,7 @@ export default function MessagesPage() {
                       }
                       className="rounded-full bg-[#050914] px-3 py-1 text-[11px] font-bold text-[#67e8f9]"
                     >
-                      {activeGroup.membersCanEditInfo ? "On" : "Admin Only"}
+                      {currentGroup.membersCanEditInfo ? "On" : "Admin Only"}
                     </button>
                   </div>
                   <div className="flex items-center justify-between">
@@ -3631,7 +3828,7 @@ export default function MessagesPage() {
                       }
                       className="rounded-full bg-[#050914] px-3 py-1 text-[11px] font-bold text-[#67e8f9]"
                     >
-                      {activeGroup.membersCanSendMedia ? "On" : "Off"}
+                      {currentGroup.membersCanSendMedia ? "On" : "Off"}
                     </button>
                   </div>
                 </div>
@@ -3640,14 +3837,14 @@ export default function MessagesPage() {
                   <p className="font-black text-white">Member Settings</p>
                   <p className="text-[11px] text-[#94a3b8]">
                     Member media sharing:{" "}
-                    {activeGroup.membersCanSendMedia ? "Enabled" : "Disabled"}
+                    {currentGroup.membersCanSendMedia ? "Enabled" : "Disabled"}
                   </p>
                 </div>
               )}
 
               <button
                 type="button"
-                onClick={() => void handleLeaveGroup(activeGroup.id)}
+                onClick={() => void handleLeaveGroup(currentGroup.id)}
                 className="w-full rounded-xl border border-rose-500/50 bg-rose-950/30 py-2.5 text-xs font-black text-rose-200 hover:bg-rose-950/60"
               >
                 Leave Group
@@ -3656,12 +3853,12 @@ export default function MessagesPage() {
           ) : (
             <>
               <div className="flex-1 space-y-2.5 overflow-y-auto p-4 text-xs">
-                {(groupMessagesById[activeGroup.id] || []).length === 0 ? (
+                {(groupMessagesById[currentGroup.id] || []).length === 0 ? (
                   <p className="py-10 text-center text-[#94a3b8]">
-                    No group messages yet in {activeGroup.name}.
+                    No group messages yet in {currentGroup.name}.
                   </p>
                 ) : (
-                  (groupMessagesById[activeGroup.id] || []).map((gm) => {
+                  (groupMessagesById[currentGroup.id] || []).map((gm) => {
                     const mine = gm.senderId === currentUserId;
                     return (
                       <div
@@ -3704,7 +3901,7 @@ export default function MessagesPage() {
                   type="text"
                   value={groupMessageInput}
                   onChange={(e) => setGroupMessageInput(e.target.value)}
-                  placeholder={`Message ${activeGroup.name} or @mention...`}
+                  placeholder={`Message ${currentGroup.name} or @mention...`}
                   className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
                 />
                 <button
@@ -4214,6 +4411,10 @@ export default function MessagesPage() {
                     incomingReq?.status === "pending" &&
                     incomingReq.senderId === person.userId;
                   const profileHref = getUserProfileHref(person.userId);
+                  const visibleAvatar =
+                    person.blocked || person.blockedByPeer
+                      ? null
+                      : person.avatarUrl;
 
                   return (
                     <div
@@ -4229,9 +4430,7 @@ export default function MessagesPage() {
                           >
                             <AvatarCircle
                               name={person.name}
-                              avatarUrl={
-                                canSeePeerDetails ? person.avatarUrl : null
-                              }
+                              avatarUrl={visibleAvatar}
                               sizeClassName="h-11 w-11"
                             />
                           </Link>
@@ -4312,40 +4511,46 @@ export default function MessagesPage() {
         <div className="fixed inset-0 mx-auto flex max-w-2xl flex-col overflow-hidden">
           <div className="shrink-0">
             <ChatTopBar
-              recipientName={activeThread?.name || "User"}
+              recipientName={currentThread ? currentThread.name : "User"}
               recipientHandle={
-                canPeerSeeMyDetails ? activeThread?.handle || "@user" : "@user"
+                canPeerSeeMyDetails && currentThread
+                  ? currentThread.handle
+                  : "@user"
               }
               recipientAvatarUrl={
-                canPeerSeeMyDetails ? activeThread?.avatarUrl || null : null
+                currentThread &&
+                !currentThread.blocked &&
+                !currentThread.blockedByPeer
+                  ? currentThread.avatarUrl || null
+                  : null
               }
               presenceText={
-                activeThread?.blocked
+                currentThread?.blocked
                   ? "Blocked"
-                  : activeThread
+                  : currentThread
                   ? formatLoginPresence(
                       activeStatusEnabled,
-                      activeThread.isOnline,
-                      activeThread.lastLoginAt,
+                      currentThread.isOnline,
+                      currentThread.lastLoginAt,
                       nowMs
                     )
                   : "Offline"
               }
               isOnline={Boolean(
                 activeStatusEnabled &&
-                  activeThread?.isOnline &&
-                  !activeThread?.blocked
+                  currentThread?.isOnline &&
+                  !currentThread?.blocked
               )}
               showPresenceBadge={Boolean(
                 activeStatusEnabled &&
                   canPeerSeeMyDetails &&
-                  !activeThread?.blocked
+                  !currentThread?.blocked
               )}
-              starred={Boolean(activeThread?.starred)}
+              starred={Boolean(currentThread?.starred)}
               callMode={callMode}
               cameraOn={cameraOn}
               micOn={micOn}
-              disabled={!activeThread || Boolean(blockedReason)}
+              disabled={!currentThread || Boolean(blockedReason)}
               onBack={() => {
                 handleTypingChange(false);
                 setChatOpen(false);
@@ -4360,37 +4565,44 @@ export default function MessagesPage() {
               onToggleCamera={() => setCameraOn((prev) => !prev)}
               onToggleMic={() => setMicOn((prev) => !prev)}
               onToggleStar={
-                activeThread ? () => toggleStar(activeThread.userId) : undefined
+                currentThread
+                  ? () => toggleStar(currentThread.userId)
+                  : undefined
               }
               onToggleSettings={
-                activeThread
+                currentThread
                   ? () => setChatSettingsOpen((prev) => !prev)
                   : undefined
               }
             />
           </div>
 
-          {chatSettingsOpen && activeThread && (
+          {chatSettingsOpen && currentThread && (
             <div className="mx-4 mt-2 shrink-0 space-y-1.5 rounded-2xl border border-slate-700 bg-[#0b1628] p-3 text-xs shadow-2xl">
               <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                 <div className="flex items-center gap-2.5">
                   <AvatarCircle
-                    name={activeThread.name}
+                    name={currentThread.name}
                     avatarUrl={
-                      canPeerSeeMyDetails ? activeThread.avatarUrl : null
+                      !currentThread.blocked && !currentThread.blockedByPeer
+                        ? currentThread.avatarUrl
+                        : null
                     }
                     sizeClassName="h-9 w-9"
                   />
                   <div>
-                    <p className="font-black text-white">{activeThread.name}</p>
+                    <p className="font-black text-white">
+                      {currentThread.name}
+                    </p>
                     <p className="text-[10px] text-[#67e8f9]">
-                      {activeThread.blocked
+                      {currentThread.blocked
                         ? "Blocked everywhere • Disconnected"
-                        : getFollowState(activeThread.userId) === "friends"
+                        : getFollowState(currentThread.userId) === "friends"
                         ? "Friends"
-                        : getFollowState(activeThread.userId) === "following"
+                        : getFollowState(currentThread.userId) === "following"
                         ? "Following"
-                        : getFollowState(activeThread.userId) === "follow_back"
+                        : getFollowState(currentThread.userId) ===
+                          "follow_back"
                         ? "Follows you"
                         : "Not connected"}
                     </p>
@@ -4405,28 +4617,31 @@ export default function MessagesPage() {
                 </button>
               </div>
 
-              {!activeThread.blocked && !activeThread.blockedByPeer && (
+              {!currentThread.blocked && !currentThread.blockedByPeer && (
                 <>
                   <Link
-                    href={getUserProfileHref(activeThread.userId)}
+                    href={getUserProfileHref(currentThread.userId)}
                     className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
                   >
-                    <span>View {activeThread.name}&apos;s Profile</span>
+                    <span>View {currentThread.name}&apos;s Profile</span>
                     <span className="text-[11px] text-[#67e8f9]">&gt;</span>
                   </Link>
 
                   <button
                     type="button"
-                    onClick={() => void handleFollowToggle(activeThread.userId)}
+                    onClick={() =>
+                      void handleFollowToggle(currentThread.userId)
+                    }
                     className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
                   >
                     <span>Friendship / Follow Connection</span>
                     <span className="text-[11px] font-bold text-[#67e8f9]">
-                      {getFollowState(activeThread.userId) === "friends"
+                      {getFollowState(currentThread.userId) === "friends"
                         ? "Friends (Unfollow)"
-                        : getFollowState(activeThread.userId) === "following"
+                        : getFollowState(currentThread.userId) === "following"
                         ? "Following (Unfollow)"
-                        : getFollowState(activeThread.userId) === "follow_back"
+                        : getFollowState(currentThread.userId) ===
+                          "follow_back"
                         ? "Follow Back"
                         : "Follow"}
                     </span>
@@ -4434,14 +4649,14 @@ export default function MessagesPage() {
 
                   <button
                     type="button"
-                    onClick={() => handleTogglePauseChat(activeThread.userId)}
+                    onClick={() => handleTogglePauseChat(currentThread.userId)}
                     className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
                   >
                     <span>
-                      {activeThread.paused ? "Resume chat" : "Pause chat"}
+                      {currentThread.paused ? "Resume chat" : "Pause chat"}
                     </span>
                     <span className="text-[11px] text-amber-300">
-                      {activeThread.paused ? "Paused" : "Active"}
+                      {currentThread.paused ? "Paused" : "Active"}
                     </span>
                   </button>
                 </>
@@ -4462,23 +4677,23 @@ export default function MessagesPage() {
                 onClick={handleReportConversationPeer}
                 className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
               >
-                <span>Report {activeThread.name}</span>
+                <span>Report {currentThread.name}</span>
                 <span className="text-[11px] text-amber-300">Report</span>
               </button>
 
-              {!activeThread.blocked && (
+              {!currentThread.blocked && (
                 <button
                   type="button"
                   onClick={handleToggleRestrictPeer}
                   className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-semibold text-slate-200 hover:bg-[#050914]"
                 >
                   <span>
-                    {activeThread.restricted
+                    {currentThread.restricted
                       ? "Unrestrict messages"
                       : "Restrict messages from this person"}
                   </span>
                   <span className="text-[11px] text-[#67e8f9]">
-                    {activeThread.restricted ? "Restricted" : "Off"}
+                    {currentThread.restricted ? "Restricted" : "Off"}
                   </span>
                 </button>
               )}
@@ -4489,12 +4704,12 @@ export default function MessagesPage() {
                 className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-bold text-rose-300 hover:bg-[#050914]"
               >
                 <span>
-                  {activeThread.blocked
+                  {currentThread.blocked
                     ? "Unblock person everywhere"
                     : "Block person everywhere & disconnect"}
                 </span>
                 <span className="text-[11px]">
-                  {activeThread.blocked ? "Unblock" : "Block"}
+                  {currentThread.blocked ? "Unblock" : "Block"}
                 </span>
               </button>
 
@@ -4503,7 +4718,7 @@ export default function MessagesPage() {
                 onClick={() =>
                   setPendingDelete({
                     kind: "conversation",
-                    userId: activeThread.userId,
+                    userId: currentThread.userId,
                   })
                 }
                 className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-bold text-rose-400 hover:bg-[#050914]"
@@ -4527,24 +4742,24 @@ export default function MessagesPage() {
             </div>
           )}
 
-          {activeThread &&
-            !activeThread.blocked &&
-            !activeThread.blockedByPeer &&
-            activeRequest?.status === "pending" &&
-            activeRequest.senderId === activeThread.userId && (
+          {currentThread &&
+            !currentThread.blocked &&
+            !currentThread.blockedByPeer &&
+            currentRequest?.status === "pending" &&
+            currentRequest.senderId === currentThread.userId && (
               <div className="mx-4 mt-2 shrink-0 space-y-2 rounded-2xl border border-[#06b6d4]/40 bg-[#0b1628] p-3 text-xs">
                 <p className="font-bold text-white">
                   Chat Request from{" "}
                   <Link
-                    href={getUserProfileHref(activeThread.userId)}
+                    href={getUserProfileHref(currentThread.userId)}
                     className="text-[#67e8f9] hover:underline"
                   >
-                    {activeThread.name}
+                    {currentThread.name}
                   </Link>
                 </p>
-                {activeRequest.initialMessage && (
+                {currentRequest.initialMessage && (
                   <p className="text-[11px] text-[#94a3b8]">
-                    &ldquo;{activeRequest.initialMessage}&rdquo;
+                    &ldquo;{currentRequest.initialMessage}&rdquo;
                   </p>
                 )}
                 <div className="flex gap-2">
@@ -4552,7 +4767,7 @@ export default function MessagesPage() {
                     type="button"
                     onClick={() =>
                       void handleRespondToChatRequest(
-                        activeThread.userId,
+                        currentThread.userId,
                         "accepted"
                       )
                     }
@@ -4564,7 +4779,7 @@ export default function MessagesPage() {
                     type="button"
                     onClick={() =>
                       void handleRespondToChatRequest(
-                        activeThread.userId,
+                        currentThread.userId,
                         "declined"
                       )
                     }
@@ -4576,11 +4791,11 @@ export default function MessagesPage() {
               </div>
             )}
 
-          {activeThread &&
+          {currentThread &&
             requiresChatRequest &&
             !(
-              activeRequest?.status === "pending" &&
-              activeRequest.senderId === activeThread.userId
+              currentRequest?.status === "pending" &&
+              currentRequest.senderId === currentThread.userId
             ) && (
               <form
                 onSubmit={(e) => void handleSendChatRequest(e)}
@@ -4589,10 +4804,10 @@ export default function MessagesPage() {
                 <p className="font-bold text-white">
                   Request to Open Chat with{" "}
                   <Link
-                    href={getUserProfileHref(activeThread.userId)}
+                    href={getUserProfileHref(currentThread.userId)}
                     className="text-[#67e8f9] hover:underline"
                   >
-                    {activeThread.name}
+                    {currentThread.name}
                   </Link>
                 </p>
                 <p className="text-[11px] text-[#94a3b8]">
@@ -4603,7 +4818,7 @@ export default function MessagesPage() {
                     type="text"
                     value={requestDraftText}
                     onChange={(e) => setRequestDraftText(e.target.value)}
-                    placeholder={`Write a chat request to ${activeThread.name}...`}
+                    placeholder={`Write a chat request to ${currentThread.name}...`}
                     className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-[#050914] px-3 py-2 text-xs text-white placeholder-[#94a3b8] outline-none focus:border-[#06b6d4]"
                   />
                   <button
@@ -4618,13 +4833,13 @@ export default function MessagesPage() {
             )}
 
           <section className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
-            {!activeThread ? (
+            {!currentThread ? (
               <p className="py-12 text-center text-xs text-[#94a3b8]">
                 Tap &lt; to pick someone to chat with.
               </p>
             ) : threadMessages.length === 0 ? (
               <p className="py-12 text-center text-xs text-[#94a3b8]">
-                Start Conversation with {activeThread.name}. Send a message,
+                Start Conversation with {currentThread.name}. Send a message,
                 attach files or location with 📎, or record a VN below.
               </p>
             ) : (
@@ -5001,16 +5216,16 @@ export default function MessagesPage() {
             className="shrink-0 border-t border-slate-800 px-3 py-2.5"
           >
             <MediaCallComposer
-              recipientName={activeThread?.name || "User"}
-              recipientCoords={activeThread?.coords ?? null}
+              recipientName={currentThread ? currentThread.name : "User"}
+              recipientCoords={currentThread ? currentThread.coords : null}
               recipientAllowsDistance={Boolean(
-                activeThread?.allowsDistance &&
+                currentThread?.allowsDistance &&
                   canPeerSeeMyDetails &&
-                  !activeThread?.blocked
+                  !currentThread?.blocked
               )}
               disappearing24h={disappearing24hEnabled}
               peerTyping={peerIsTypingNow}
-              disabled={!activeThread}
+              disabled={!currentThread}
               uploading={uploadingMedia}
               blockedReason={blockedReason}
               onSendMessage={handleSendMessage}
@@ -5021,16 +5236,16 @@ export default function MessagesPage() {
         </div>
       )}
 
-      {blockPromptTarget && (
+      {currentBlockTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4">
           <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-700 bg-[#0b1628] p-4 text-xs shadow-2xl">
             <h3 className="text-sm font-black text-white">
-              Block {blockPromptTarget.name} Everywhere?
+              Block {currentBlockTarget.name} Everywhere?
             </h3>
             <p className="text-[11px] text-[#94a3b8]">
               Blocking will disconnect your follow/friend relationship, disable
               calls and messages, and hide your activity from each other across
-              POJAX T-N until you unblock {blockPromptTarget.name}.
+              POJAX T-N until you unblock {currentBlockTarget.name}.
             </p>
             <div className="flex flex-col gap-2 pt-1">
               <button

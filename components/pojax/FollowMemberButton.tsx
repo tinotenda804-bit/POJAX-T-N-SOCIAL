@@ -6,6 +6,7 @@ import ConfirmDeleteModal from "@/components/pojax/ConfirmDeleteModal";
 import {
   FollowState,
   getMemberFollowState,
+  POJAX_SYNC_EVENT,
   removeMemberFollow,
   sendMemberFollow,
 } from "@/lib/pojaxFollow";
@@ -13,11 +14,13 @@ import {
 type FollowMemberButtonProps = {
   targetUserId: string;
   targetName?: string;
+  onStateChange?: (nextState: FollowState) => void;
 };
 
 export default function FollowMemberButton({
   targetUserId,
-  targetName = "this member",
+  targetName = "this user",
+  onStateChange,
 }: FollowMemberButtonProps) {
   const [supabase] = useState(() => createClient());
   const [followState, setFollowState] = useState<FollowState>("none");
@@ -31,7 +34,6 @@ export default function FollowMemberButton({
     const res = await getMemberFollowState(targetUserId);
     let resolvedState: FollowState = res.state;
 
-    // Fallback check against member_follows and user_follows so Reels/Connections follows stay synced
     if (resolvedState === "none") {
       const {
         data: { user },
@@ -54,25 +56,21 @@ export default function FollowMemberButton({
         ]);
 
         if (mf || uf) {
-          resolvedState =
-            mf?.status === "pending" ? "pending" : "accepted";
+          resolvedState = mf?.status === "pending" ? "pending" : "accepted";
         }
       }
     }
 
     setFollowState(resolvedState);
+    onStateChange?.(resolvedState);
     if (res.errorMessage) {
       setStatusError(res.errorMessage);
     }
-  }, [supabase, targetUserId]);
+  }, [supabase, targetUserId, onStateChange]);
 
   useEffect(() => {
     let active = true;
-    async function load() {
-      await syncFollowState();
-      if (!active) return;
-    }
-    void load();
+    void syncFollowState();
 
     const channel = supabase
       .channel(`follow-btn-${targetUserId}`)
@@ -92,8 +90,18 @@ export default function FollowMemberButton({
       )
       .subscribe();
 
+    function handleSyncEvent(event: Event) {
+      const customEvent = event as CustomEvent<{ targetUserId?: string }>;
+      if (!customEvent.detail?.targetUserId || customEvent.detail.targetUserId === targetUserId) {
+        if (active) void syncFollowState();
+      }
+    }
+
+    window.addEventListener(POJAX_SYNC_EVENT, handleSyncEvent);
+
     return () => {
       active = false;
+      window.removeEventListener(POJAX_SYNC_EVENT, handleSyncEvent);
       supabase.removeChannel(channel);
     };
   }, [supabase, syncFollowState, targetUserId]);
@@ -132,11 +140,14 @@ export default function FollowMemberButton({
 
     setLoading(false);
 
-    if (res.errorMessage) {
-      setStatusError(res.errorMessage);
+    if (res.errorMessage || !res.ok) {
+      setStatusError(res.errorMessage || "Could not follow user.");
       return;
     }
-    setFollowState(res.state === "none" ? "accepted" : res.state);
+
+    const nextState: FollowState = res.state === "none" ? "accepted" : res.state;
+    setFollowState(nextState);
+    onStateChange?.(nextState);
   }
 
   async function handleConfirmUnfollowYes() {
@@ -166,11 +177,13 @@ export default function FollowMemberButton({
 
     setLoading(false);
 
-    if (res.errorMessage) {
-      setStatusError(res.errorMessage);
+    if (res.errorMessage || !res.ok) {
+      setStatusError(res.errorMessage || "Could not unfollow user.");
       return;
     }
+
     setFollowState("none");
+    onStateChange?.("none");
   }
 
   const label =

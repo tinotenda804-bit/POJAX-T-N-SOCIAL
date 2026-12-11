@@ -1,20 +1,53 @@
+"use client";
+
 import { createClient } from "@/lib/supabase";
 
 export type FollowState = "none" | "pending" | "accepted";
 
+export type FollowActionResult = {
+  ok: boolean;
+  state: FollowState;
+  errorMessage?: string | null;
+};
+
+export const POJAX_SYNC_EVENT = "pojax:follow-or-profile-sync";
+
+export type FollowSyncDetail = {
+  actorId?: string;
+  targetUserId?: string;
+  followState?: FollowState;
+  avatarUrl?: string | null;
+};
+
+export function emitPojaXSync(detail: FollowSyncDetail = {}) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<FollowSyncDetail>(POJAX_SYNC_EVENT, { detail })
+  );
+}
+
 export async function getMemberFollowState(
   targetUserId: string
-): Promise<{ state: FollowState; errorMessage: string | null }> {
+): Promise<FollowActionResult> {
+  if (!targetUserId) {
+    return { ok: true, state: "none", errorMessage: null };
+  }
+
   const supabase = createClient();
   const {
     data: { user },
+    error: authError,
   } = await supabase.auth.getUser();
 
-  if (!user || !targetUserId || user.id === targetUserId) {
-    return { state: "none", errorMessage: null };
+  if (authError || !user) {
+    return { ok: true, state: "none", errorMessage: null };
   }
 
-  const [memberRes, userRes] = await Promise.all([
+  if (user.id === targetUserId) {
+    return { ok: true, state: "none", errorMessage: null };
+  }
+
+  const [memberRes, userFollowRes] = await Promise.all([
     supabase
       .from("member_follows")
       .select("status")
@@ -29,117 +62,114 @@ export async function getMemberFollowState(
       .maybeSingle(),
   ]);
 
-  if (memberRes.error && userRes.error) {
-    return { state: "none", errorMessage: memberRes.error.message };
-  }
-
-  if (memberRes.data) {
-    const status = String(memberRes.data.status || "accepted");
-    if (status === "declined" || status === "blocked") {
-      return { state: "none", errorMessage: null };
-    }
+  if (memberRes.error && userFollowRes.error) {
     return {
-      state: status === "pending" ? "pending" : "accepted",
-      errorMessage: null,
+      ok: false,
+      state: "none",
+      errorMessage: memberRes.error.message || userFollowRes.error.message,
     };
   }
 
-  if (userRes.data) {
-    return { state: "accepted", errorMessage: null };
+  const rawStatus = String(memberRes.data?.status || "").toLowerCase();
+  if (rawStatus === "pending") {
+    return { ok: true, state: "pending", errorMessage: null };
+  }
+  if (
+    memberRes.data &&
+    rawStatus !== "declined" &&
+    rawStatus !== "blocked"
+  ) {
+    return { ok: true, state: "accepted", errorMessage: null };
+  }
+  if (userFollowRes.data) {
+    return { ok: true, state: "accepted", errorMessage: null };
   }
 
-  return { state: "none", errorMessage: null };
+  return { ok: true, state: "none", errorMessage: null };
 }
 
 export async function sendMemberFollow(
   targetUserId: string
-): Promise<{ state: FollowState; errorMessage: string | null }> {
+): Promise<FollowActionResult> {
+  if (!targetUserId) {
+    return { ok: false, state: "none", errorMessage: "Missing target user." };
+  }
+
   const supabase = createClient();
   const {
     data: { user },
+    error: authError,
   } = await supabase.auth.getUser();
 
-  if (!user) {
-    return { state: "none", errorMessage: "Please log in to follow users." };
-  }
-
-  if (user.id === targetUserId) {
-    return { state: "none", errorMessage: "You cannot follow your own account." };
-  }
-
-  const [publicRes, profileRes] = await Promise.all([
-    supabase
-      .from("member_public_profiles")
-      .select("is_private, allow_follow_requests")
-      .eq("user_id", targetUserId)
-      .maybeSingle(),
-    supabase
-      .from("profiles")
-      .select("is_private")
-      .eq("id", targetUserId)
-      .maybeSingle(),
-  ]);
-
-  if (publicRes.error && profileRes.error) {
-    return { state: "none", errorMessage: publicRes.error.message };
-  }
-
-  if (publicRes.data && publicRes.data.allow_follow_requests === false) {
+  if (authError || !user) {
     return {
+      ok: false,
       state: "none",
-      errorMessage: "This user is not accepting follow requests.",
+      errorMessage: "Sign in to follow users on POJAX.",
     };
   }
 
-  const isPrivate = Boolean(
-    publicRes.data?.is_private ?? profileRes.data?.is_private ?? false
-  );
+  if (user.id === targetUserId) {
+    return { ok: false, state: "none", errorMessage: null };
+  }
 
-  const nextStatus: "pending" | "accepted" = isPrivate
-    ? "pending"
-    : "accepted";
-
-  const { error: upsertError } = await supabase
-    .from("member_follows")
-    .upsert(
+  const [memberRes, userFollowRes] = await Promise.all([
+    supabase.from("member_follows").upsert(
       {
         follower_id: user.id,
         followed_id: targetUserId,
-        status: nextStatus,
+        status: "accepted",
       },
       { onConflict: "follower_id,followed_id" }
-    );
-
-  if (upsertError) {
-    return { state: "none", errorMessage: upsertError.message };
-  }
-
-  if (nextStatus === "accepted") {
-    await supabase.from("user_follows").upsert(
+    ),
+    supabase.from("user_follows").upsert(
       {
         follower_id: user.id,
         following_id: targetUserId,
       },
       { onConflict: "follower_id,following_id", ignoreDuplicates: true }
-    );
+    ),
+  ]);
+
+  if (memberRes.error && userFollowRes.error) {
+    return {
+      ok: false,
+      state: "none",
+      errorMessage: memberRes.error.message || userFollowRes.error.message,
+    };
   }
 
-  return { state: nextStatus, errorMessage: null };
+  emitPojaXSync({
+    actorId: user.id,
+    targetUserId,
+    followState: "accepted",
+  });
+
+  return { ok: true, state: "accepted", errorMessage: null };
 }
 
 export async function removeMemberFollow(
   targetUserId: string
-): Promise<{ errorMessage: string | null }> {
+): Promise<FollowActionResult> {
+  if (!targetUserId) {
+    return { ok: false, state: "none", errorMessage: "Missing target user." };
+  }
+
   const supabase = createClient();
   const {
     data: { user },
+    error: authError,
   } = await supabase.auth.getUser();
 
-  if (!user) {
-    return { errorMessage: "Please log in first." };
+  if (authError || !user) {
+    return {
+      ok: false,
+      state: "none",
+      errorMessage: "Sign in to update follow status.",
+    };
   }
 
-  const [memberDel, userDel] = await Promise.all([
+  const [memberDel, userFollowDel] = await Promise.all([
     supabase
       .from("member_follows")
       .delete()
@@ -152,6 +182,19 @@ export async function removeMemberFollow(
       .eq("following_id", targetUserId),
   ]);
 
-  const err = memberDel.error || userDel.error;
-  return { errorMessage: err ? err.message : null };
+  if (memberDel.error && userFollowDel.error) {
+    return {
+      ok: false,
+      state: "accepted",
+      errorMessage: memberDel.error.message || userFollowDel.error.message,
+    };
+  }
+
+  emitPojaXSync({
+    actorId: user.id,
+    targetUserId,
+    followState: "none",
+  });
+
+  return { ok: true, state: "none", errorMessage: null };
 }

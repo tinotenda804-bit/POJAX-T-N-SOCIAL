@@ -85,6 +85,15 @@ type ProfileRecord = {
 const MENTION_REGEX = /(@[a-zA-Z0-9._]{2,24})/g;
 const USERNAME_ALLOWED_REGEX = /^[a-z0-9_]+(\.[a-z0-9_]+)*$/;
 
+function stripReelMeta(raw: string | null | undefined): string {
+  const safe = raw ?? "";
+  const match = safe.match(/^\[\[([^\]]*)\]\]\s*([\s\S]*)$/);
+  if (!match) {
+    return safe.replace(/\[\[[^\]]*\]\]/g, "").trim();
+  }
+  return match[2].trim();
+}
+
 function validateUsernameClient(raw: string): {
   valid: boolean;
   clean: string;
@@ -166,6 +175,7 @@ export default function PojaXProfileView({
 
   const [photos, setPhotos] = useState<ProfilePhotoItem[]>([]);
   const [posts, setPosts] = useState<TimelineItem[]>([]);
+  const [profileReels, setProfileReels] = useState<TimelineItem[]>([]);
   const [likedPosts, setLikedPosts] = useState<TimelineItem[]>([]);
   const [followersList, setFollowersList] = useState<FollowPerson[]>([]);
   const [followingList, setFollowingList] = useState<FollowPerson[]>([]);
@@ -246,6 +256,27 @@ export default function PojaXProfileView({
     [isOwnerMode, viewerId, isFollowing, canViewAccountContent]
   );
 
+  const resolveReelVideoUrl = useCallback(
+    async (videoPath: string | null | undefined): Promise<string | null> => {
+      const clean = String(videoPath || "").trim();
+      if (!clean) return null;
+      if (clean.startsWith("http://") || clean.startsWith("https://")) {
+        return clean;
+      }
+      const { data: signed } = await supabase.storage
+        .from("reels-media")
+        .createSignedUrl(clean, 3600);
+      if (signed?.signedUrl) {
+        return signed.signedUrl;
+      }
+      const { data: pub } = supabase.storage
+        .from("reels-media")
+        .getPublicUrl(clean);
+      return pub?.publicUrl || null;
+    },
+    [supabase]
+  );
+
   const loadCommentsForPhoto = useCallback(
     async (photoId: string) => {
       setLoadingComments(true);
@@ -257,22 +288,44 @@ export default function PojaXProfileView({
           .order("created_at", { ascending: true });
 
         const rows = rawComments ?? [];
-        const authorIds = Array.from(new Set(rows.map((r) => String(r.user_id))));
+        const authorIds = Array.from(
+          new Set(rows.map((r) => String(r.user_id)))
+        );
         const profileMap = new Map<
           string,
           { name: string; avatar: string | null }
         >();
 
         if (authorIds.length > 0) {
-          const { data: profRows } = await supabase
-            .from("profiles")
-            .select("id,full_name,avatar_url")
-            .in("id", authorIds);
+          const [profRes, pubRes] = await Promise.all([
+            supabase
+              .from("profiles")
+              .select("id,full_name,avatar_url")
+              .in("id", authorIds),
+            supabase
+              .from("member_public_profiles")
+              .select("user_id,display_name,avatar_url")
+              .in("user_id", authorIds),
+          ]);
 
-          for (const p of profRows ?? []) {
-            profileMap.set(String(p.id), {
-              name: String(p.full_name || `User ${String(p.id).slice(0, 6)}`),
+          for (const p of pubRes.data ?? []) {
+            const uid = String(p.user_id || "");
+            if (!uid) continue;
+            profileMap.set(uid, {
+              name: String(
+                p.display_name || `User ${uid.slice(0, 6)}`
+              ).trim(),
               avatar: (p.avatar_url as string | null) ?? null,
+            });
+          }
+
+          for (const p of profRes.data ?? []) {
+            const uid = String(p.id || "");
+            if (!uid) continue;
+            const prev = profileMap.get(uid);
+            profileMap.set(uid, {
+              name: String(p.full_name || prev?.name || `User ${uid.slice(0, 6)}`).trim(),
+              avatar: (p.avatar_url as string | null) ?? prev?.avatar ?? null,
             });
           }
         }
@@ -344,8 +397,17 @@ export default function PojaXProfileView({
           if (byHandle?.id) {
             targetUid = String(byHandle.id);
           } else {
-            setProfile(null);
-            return;
+            const { data: pubByHandle } = await supabase
+              .from("member_public_profiles")
+              .select("user_id")
+              .ilike("username", cleanHandle)
+              .maybeSingle();
+            if (pubByHandle?.user_id) {
+              targetUid = String(pubByHandle.user_id);
+            } else {
+              setProfile(null);
+              return;
+            }
           }
         }
       }
@@ -361,6 +423,7 @@ export default function PojaXProfileView({
         userFollowingRes,
         photosRes,
         postsRes,
+        reelsRes,
         likedPostIdsRes,
         seemiRes,
       ] = await Promise.all([
@@ -408,6 +471,12 @@ export default function PojaXProfileView({
           .order("created_at", { ascending: false })
           .limit(50),
         supabase
+          .from("reels")
+          .select("id,user_id,caption,video_path,created_at")
+          .eq("user_id", targetUid)
+          .order("created_at", { ascending: false })
+          .limit(50),
+        supabase
           .from("post_likes")
           .select("post_id")
           .eq("user_id", targetUid)
@@ -427,6 +496,17 @@ export default function PojaXProfileView({
 
       const activeSeeMiRows = Array.isArray(seemiRes.data) ? seemiRes.data : [];
       setHasActiveSeeMi(!seemiRes.error && activeSeeMiRows.length > 0);
+
+      const rawPhotos = (photosRes.data ?? []) as Record<string, unknown>[];
+      const currentPhotoRow =
+        rawPhotos.find((p) => Boolean(p.is_current_avatar)) ??
+        rawPhotos[0] ??
+        null;
+      const photoFallbackAvatar = currentPhotoRow
+        ? String(
+            currentPhotoRow.avatar_crop_url || currentPhotoRow.image_url || ""
+          ).trim() || null
+        : null;
 
       const fallbackName =
         (targetUid === currentUid
@@ -484,15 +564,52 @@ export default function PojaXProfileView({
       );
 
       if (allRelatedIds.length > 0) {
-        const { data: relatedProfiles } = await supabase
-          .from("profiles")
-          .select("id,full_name,username,avatar_url")
-          .in("id", allRelatedIds);
+        const [relatedProfilesRes, relatedPubRes, relatedPhotosRes] =
+          await Promise.all([
+            supabase
+              .from("profiles")
+              .select("id,full_name,username,avatar_url")
+              .in("id", allRelatedIds),
+            supabase
+              .from("member_public_profiles")
+              .select("user_id,display_name,username,avatar_url")
+              .in("user_id", allRelatedIds),
+            supabase
+              .from("profile_photos")
+              .select("user_id,image_url,avatar_crop_url,is_current_avatar,created_at")
+              .in("user_id", allRelatedIds)
+              .order("created_at", { ascending: false }),
+          ]);
 
         const relatedMap = new Map<string, FollowPerson>();
-        for (const rp of relatedProfiles ?? []) {
-          const rid = String(rp.id);
-          const rName = String(rp.full_name || `User ${rid.slice(0, 6)}`);
+        const photoAvatarByUser = new Map<string, string>();
+
+        for (const ph of relatedPhotosRes.data ?? []) {
+          const uid = String(ph.user_id || "");
+          if (!uid) continue;
+          const url = String(ph.avatar_crop_url || ph.image_url || "").trim();
+          if (!url) continue;
+          if (ph.is_current_avatar || !photoAvatarByUser.has(uid)) {
+            photoAvatarByUser.set(uid, url);
+          }
+        }
+
+        for (const id of allRelatedIds) {
+          const shortLabel = `User ${id.slice(0, 6)}`;
+          relatedMap.set(id, {
+            id,
+            fullName: shortLabel,
+            username: `user.${id.slice(0, 6)}`,
+            avatarUrl: photoAvatarByUser.get(id) ?? null,
+          });
+        }
+
+        for (const rp of relatedPubRes.data ?? []) {
+          const rid = String(rp.user_id || "");
+          if (!rid) continue;
+          const rName = String(
+            rp.display_name || relatedMap.get(rid)?.fullName || `User ${rid.slice(0, 6)}`
+          ).trim();
           const rHandle = String(
             rp.username || rName.toLowerCase().replace(/[^a-z0-9_]+/g, ".")
           );
@@ -500,7 +617,34 @@ export default function PojaXProfileView({
             id: rid,
             fullName: rName,
             username: rHandle,
-            avatarUrl: (rp.avatar_url as string | null) ?? null,
+            avatarUrl:
+              (rp.avatar_url as string | null) ??
+              photoAvatarByUser.get(rid) ??
+              null,
+          });
+        }
+
+        for (const rp of relatedProfilesRes.data ?? []) {
+          const rid = String(rp.id || "");
+          if (!rid) continue;
+          const existing = relatedMap.get(rid);
+          const rName = String(
+            rp.full_name || existing?.fullName || `User ${rid.slice(0, 6)}`
+          ).trim();
+          const rHandle = String(
+            rp.username ||
+              existing?.username ||
+              rName.toLowerCase().replace(/[^a-z0-9_]+/g, ".")
+          );
+          relatedMap.set(rid, {
+            id: rid,
+            fullName: rName,
+            username: rHandle,
+            avatarUrl:
+              (rp.avatar_url as string | null) ??
+              existing?.avatarUrl ??
+              photoAvatarByUser.get(rid) ??
+              null,
           });
         }
 
@@ -559,7 +703,7 @@ export default function PojaXProfileView({
         avatarUrl:
           (privRow.avatar_url as string | null) ??
           (pubRow.avatar_url as string | null) ??
-          null,
+          photoFallbackAvatar,
         pojaredActive: Boolean(badgeRow.pojared_active ?? false),
         followersAwardActive: Boolean(badgeRow.followers_award_active ?? false),
         followersAwardMilestone:
@@ -587,7 +731,6 @@ export default function PojaXProfileView({
       setDraftShowOnline(showOnline);
       setDraftOnlineVis(onlineVis);
 
-      const rawPhotos = (photosRes.data ?? []) as Record<string, unknown>[];
       const photoIds = rawPhotos.map((p) => String(p.id));
       const likesByPhoto = new Map<string, Set<string>>();
       const commentsCountByPhoto = new Map<string, number>();
@@ -671,6 +814,27 @@ export default function PojaXProfileView({
       const rawPosts = (postsRes.data ?? []) as Record<string, unknown>[];
       setPosts(rawPosts.map(mapPostRow));
 
+      const rawReels = (reelsRes.data ?? []) as Record<string, unknown>[];
+      const mappedReels: TimelineItem[] = [];
+      for (const r of rawReels) {
+        const resolvedUrl = await resolveReelVideoUrl(
+          r.video_path as string | null | undefined
+        );
+        if (!resolvedUrl) continue;
+        mappedReels.push({
+          id: String(r.id),
+          authorId: String(r.user_id || targetUid),
+          titleOrCaption: stripReelMeta(r.caption as string | null | undefined),
+          createdAt: String(r.created_at || new Date().toISOString()),
+          mediaUrl: resolvedUrl,
+          mediaType: "reel",
+          postContext: "reel",
+          privacyMode: "everyone",
+          viewsCount: 0,
+        });
+      }
+      setProfileReels(mappedReels);
+
       const likedIds = (likedPostIdsRes.data ?? []).map((r) =>
         String(r.post_id)
       );
@@ -688,7 +852,7 @@ export default function PojaXProfileView({
     } finally {
       setLoading(false);
     }
-  }, [requestedUserIdOrHandle, supabase]);
+  }, [requestedUserIdOrHandle, supabase, resolveReelVideoUrl]);
 
   useEffect(() => {
     void loadProfile();
@@ -1164,13 +1328,25 @@ export default function PojaXProfileView({
     return [...uploadedProfilePics, ...postPhotos];
   }, [visiblePhotos, visiblePosts]);
 
-  const reelItems = useMemo(
-    () =>
-      visiblePosts.filter(
-        (p) => (p.mediaType === "video" || p.mediaType === "reel") && p.mediaUrl
-      ),
-    [visiblePosts]
-  );
+  const reelItems = useMemo(() => {
+    const postVideos = visiblePosts.filter(
+      (p) => (p.mediaType === "video" || p.mediaType === "reel") && p.mediaUrl
+    );
+    if (!canViewAccountContent) return postVideos;
+
+    const seenIds = new Set(postVideos.map((item) => item.id));
+    const merged = [...postVideos];
+    for (const r of profileReels) {
+      if (!seenIds.has(r.id)) {
+        seenIds.add(r.id);
+        merged.push(r);
+      }
+    }
+    return merged.sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [visiblePosts, profileReels, canViewAccountContent]);
 
   const activePhoto = useMemo(
     () => photos.find((p) => p.id === activePhotoId) ?? null,
@@ -1416,7 +1592,9 @@ export default function PojaXProfileView({
               type="button"
               onClick={() => {
                 if (!canViewAccountContent) {
-                  setNotice("Follow this private account to see their followers.");
+                  setNotice(
+                    "Follow this private account to see their followers."
+                  );
                   return;
                 }
                 setFollowModalMode("followers");
@@ -1433,7 +1611,9 @@ export default function PojaXProfileView({
               type="button"
               onClick={() => {
                 if (!canViewAccountContent) {
-                  setNotice("Follow this private account to see who they follow.");
+                  setNotice(
+                    "Follow this private account to see who they follow."
+                  );
                   return;
                 }
                 setFollowModalMode("following");

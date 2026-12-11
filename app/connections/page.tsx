@@ -5,6 +5,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 import AvatarCircle from "@/components/pojax/AvatarCircle";
 import ConfirmDeleteModal from "@/components/pojax/ConfirmDeleteModal";
+import { POJAX_SYNC_EVENT } from "@/lib/pojaxFollow";
 
 type ConnectionPerson = {
   userId: string;
@@ -61,7 +62,9 @@ export default function ConnectionsPage() {
       const [
         { data: outgoingRows, error: outErr },
         { data: incomingRows, error: inErr },
-        { data: allProfiles, error: profErr },
+        { data: allPublicProfiles, error: profErr },
+        { data: allPrivateProfiles },
+        { data: allProfilePhotos },
       ] = await Promise.all([
         supabase
           .from("member_follows")
@@ -72,6 +75,12 @@ export default function ConnectionsPage() {
           .select("follower_id, status")
           .eq("followed_id", user.id),
         supabase.from("member_public_profiles").select("*").limit(200),
+        supabase.from("profiles").select("*").limit(200),
+        supabase
+          .from("profile_photos")
+          .select("user_id,image_url,avatar_crop_url,is_current_avatar,created_at")
+          .order("created_at", { ascending: false })
+          .limit(400),
       ]);
 
       if (outErr || inErr || profErr) {
@@ -104,31 +113,81 @@ export default function ConnectionsPage() {
         }
       }
 
+      const pubByUserId = new Map<string, Record<string, unknown>>();
+      for (const row of allPublicProfiles || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.user_id || r.id || "").trim();
+        if (uid && !pubByUserId.has(uid)) {
+          pubByUserId.set(uid, r);
+        }
+      }
+
+      const privByUserId = new Map<string, Record<string, unknown>>();
+      for (const row of allPrivateProfiles || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.id || r.user_id || "").trim();
+        if (uid && !privByUserId.has(uid)) {
+          privByUserId.set(uid, r);
+        }
+      }
+
+      const photoUrlByUserId = new Map<string, string>();
+      for (const row of allProfilePhotos || []) {
+        const r = row as Record<string, unknown>;
+        const uid = String(r.user_id || "").trim();
+        if (!uid) continue;
+        const candidateUrl = String(
+          r.avatar_crop_url || r.image_url || ""
+        ).trim();
+        if (!candidateUrl) continue;
+        if (Boolean(r.is_current_avatar) || !photoUrlByUserId.has(uid)) {
+          photoUrlByUserId.set(uid, candidateUrl);
+        }
+      }
+
+      const allKnownIds = new Set<string>([
+        ...pubByUserId.keys(),
+        ...privByUserId.keys(),
+        ...photoUrlByUserId.keys(),
+        ...outgoingStatusByUser.keys(),
+        ...incomingStatusByUser.keys(),
+      ]);
+
       const profileMap = new Map<
         string,
         { displayName: string; username: string; avatarUrl: string | null }
       >();
 
-      for (const row of allProfiles || []) {
-        const r = row as Record<string, unknown>;
-        const uid = String(r.user_id || r.id || "").trim();
-        if (!uid || profileMap.has(uid)) continue;
+      for (const uid of allKnownIds) {
+        if (!uid) continue;
+        const pub = pubByUserId.get(uid) ?? {};
+        const priv = privByUserId.get(uid) ?? {};
+
+        const username = String(pub.username || priv.username || "")
+          .trim()
+          .replace(/^@+/, "");
+
+        const rawName = String(
+          pub.display_name ||
+            pub.full_name ||
+            pub.name ||
+            priv.full_name ||
+            priv.display_name ||
+            priv.name ||
+            username ||
+            "User"
+        ).trim();
+
+        const resolvedAvatar =
+          (typeof priv.avatar_url === "string" && priv.avatar_url.trim()) ||
+          (typeof pub.avatar_url === "string" && pub.avatar_url.trim()) ||
+          photoUrlByUserId.get(uid) ||
+          null;
 
         profileMap.set(uid, {
-          displayName: String(
-            r.display_name ||
-              r.full_name ||
-              r.name ||
-              r.username ||
-              "POJAX Account"
-          ).trim(),
-          username: String(r.username || "")
-            .trim()
-            .replace(/^@+/, ""),
-          avatarUrl:
-            typeof r.avatar_url === "string" && r.avatar_url.trim()
-              ? r.avatar_url.trim()
-              : null,
+          displayName: rawName,
+          username,
+          avatarUrl: resolvedAvatar,
         });
       }
 
@@ -140,7 +199,7 @@ export default function ConnectionsPage() {
         const info = profileMap.get(uid);
         return {
           userId: uid,
-          displayName: info?.displayName || "POJAX Account",
+          displayName: info?.displayName || "User",
           username: info?.username || "",
           avatarUrl: info?.avatarUrl || null,
           status,
@@ -184,7 +243,8 @@ export default function ConnectionsPage() {
 
       // Put people who already follow you at the front of Find People
       nextFindPeople.sort(
-        (a, b) => Number(Boolean(b.followsYouBack)) - Number(Boolean(a.followsYouBack))
+        (a, b) =>
+          Number(Boolean(b.followsYouBack)) - Number(Boolean(a.followsYouBack))
       );
 
       setFollowingList(nextFollowing);
@@ -202,7 +262,42 @@ export default function ConnectionsPage() {
 
   useEffect(() => {
     void loadConnections();
-  }, [loadConnections]);
+
+    const handleSync = () => {
+      void loadConnections();
+    };
+    window.addEventListener(POJAX_SYNC_EVENT, handleSync);
+
+    const channel = supabase
+      .channel("pojax-connections-sync")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "member_follows" },
+        () => {
+          void loadConnections();
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "profile_photos" },
+        () => {
+          void loadConnections();
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "profiles" },
+        () => {
+          void loadConnections();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      window.removeEventListener(POJAX_SYNC_EVENT, handleSync);
+      void supabase.removeChannel(channel);
+    };
+  }, [loadConnections, supabase]);
 
   async function handleFollowPerson(targetUserId: string) {
     if (!currentUserId || busyUserId) return;
@@ -223,6 +318,16 @@ export default function ConnectionsPage() {
     if (error) {
       setStatusMessage(error.message);
       return;
+    }
+
+    try {
+      window.dispatchEvent(
+        new CustomEvent(POJAX_SYNC_EVENT, {
+          detail: { actorId: currentUserId, targetUserId, following: true },
+        })
+      );
+    } catch {
+      // Ignore event dispatch errors
     }
 
     await loadConnections();
@@ -255,6 +360,20 @@ export default function ConnectionsPage() {
     if (error) {
       setStatusMessage(error.message);
       return;
+    }
+
+    try {
+      window.dispatchEvent(
+        new CustomEvent(POJAX_SYNC_EVENT, {
+          detail: {
+            actorId: currentUserId,
+            targetUserId: target.targetUserId,
+            following: false,
+          },
+        })
+      );
+    } catch {
+      // Ignore event dispatch errors
     }
 
     await loadConnections();
@@ -327,7 +446,6 @@ export default function ConnectionsPage() {
             </button>
           </div>
 
-          {/* Count displayed below the first button (Following) */}
           <div className="flex flex-wrap items-center gap-3 px-1 text-xs font-bold text-[#94a3b8]">
             <span
               className={
@@ -354,57 +472,6 @@ export default function ConnectionsPage() {
             </span>
           </div>
         </div>
-
-        {/* Scrollable Find People strip like Dashboard */}
-        {activeTab === "find_people" && !loading && findPeopleList.length > 0 && (
-          <section className="rounded-2xl border border-slate-700 bg-[#0b1628] p-4">
-            <div className="mb-2.5 flex items-center justify-between">
-              <h2 className="text-xs font-black uppercase tracking-wider text-[#67e8f9]">
-                Find People
-              </h2>
-              <span className="text-[11px] text-[#94a3b8]">
-                Scroll &rarr;
-              </span>
-            </div>
-
-            <div className="flex gap-3 overflow-x-auto pb-2">
-              {findPeopleList.map((person) => (
-                <div
-                  key={`strip-${person.userId}`}
-                  className="flex w-40 shrink-0 flex-col items-center justify-between rounded-2xl border border-slate-800 bg-[#050914] p-3 text-center"
-                >
-                  <Link
-                    href={`/member/${encodeURIComponent(person.userId)}`}
-                    className="flex flex-col items-center"
-                  >
-                    <AvatarCircle
-                      name={person.displayName}
-                      avatarUrl={person.avatarUrl}
-                      sizeClassName="h-12 w-12"
-                    />
-                    <p className="mt-2 line-clamp-1 text-xs font-bold text-white hover:text-[#67e8f9]">
-                      {person.displayName}
-                    </p>
-                    {person.username && (
-                      <p className="line-clamp-1 text-[11px] text-[#06b6d4]">
-                        @{person.username}
-                      </p>
-                    )}
-                  </Link>
-
-                  <button
-                    type="button"
-                    disabled={busyUserId === person.userId}
-                    onClick={() => void handleFollowPerson(person.userId)}
-                    className="mt-2.5 w-full rounded-full bg-[#06b6d4] px-3 py-1.5 text-xs font-black text-[#050914] hover:bg-[#67e8f9] disabled:opacity-50"
-                  >
-                    {person.followsYouBack ? "Follow Back" : "Follow"}
-                  </button>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
 
         {statusMessage && (
           <div className="rounded-2xl border border-rose-500/30 bg-[#0b1628] p-4 text-xs text-rose-300">

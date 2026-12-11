@@ -5,6 +5,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase";
 import { resolveAllowedMentionUserIds } from "@/lib/mentions-and-profiles";
 import { syncGroupedLikeNotification } from "@/lib/dashboard/engagement-utils";
+import { POJAX_SYNC_EVENT } from "@/lib/pojaxFollow";
 
 type Reaction =
   | "like"
@@ -426,7 +427,7 @@ function renderTextWithMentions(
       return (
         <Link
           key={idx}
-          href={`/profile/${matched.userId}`}
+          href={`/profile/${encodeURIComponent(matched.userId)}`}
           onPointerDown={onNavigate}
           onClick={onNavigate}
           className="font-bold text-sky-400 underline-offset-2 hover:text-sky-300 hover:underline"
@@ -445,7 +446,7 @@ function renderTextWithMentions(
 }
 
 export default function ReelsPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [userId, setUserId] = useState("");
   const [myName, setMyName] = useState("");
@@ -456,6 +457,9 @@ export default function ReelsPage() {
   }, []);
 
   const [reels, setReels] = useState<Reel[]>([]);
+  const [brokenAvatarReelIds, setBrokenAvatarReelIds] = useState<Set<string>>(
+    new Set()
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -600,12 +604,17 @@ export default function ReelsPage() {
         cachedPrivateIds = new Set();
       }
 
-      const [privRes, pubRes] = await Promise.all([
+      const [privRes, pubRes, photoRes] = await Promise.all([
         supabase.from("profiles").select("*").in("id", ids),
         supabase
           .from("member_public_profiles")
           .select("*")
           .in("user_id", ids),
+        supabase
+          .from("profile_photos")
+          .select("user_id,image_url,avatar_crop_url,is_current_avatar,created_at")
+          .in("user_id", ids)
+          .order("created_at", { ascending: false }),
       ]);
 
       const privById = new Map<string, Record<string, unknown>>();
@@ -618,6 +627,19 @@ export default function ReelsPage() {
       for (const row of (pubRes.data ?? []) as Record<string, unknown>[]) {
         const id = String(row.user_id || row.id || "");
         if (id) pubById.set(id, row);
+      }
+
+      const photoUrlById = new Map<string, string>();
+      for (const row of (photoRes.data ?? []) as Record<string, unknown>[]) {
+        const uid = String(row.user_id || "").trim();
+        if (!uid) continue;
+        const candidateUrl = String(
+          row.avatar_crop_url || row.image_url || ""
+        ).trim();
+        if (!candidateUrl) continue;
+        if (Boolean(row.is_current_avatar) || !photoUrlById.has(uid)) {
+          photoUrlById.set(uid, candidateUrl);
+        }
       }
 
       const nextPrivateIds = new Set<string>(cachedPrivateIds);
@@ -647,15 +669,16 @@ export default function ReelsPage() {
         if (isPrivate) nextPrivateIds.add(uid);
         else nextPrivateIds.delete(uid);
 
-        const avatar =
-          (priv.avatar_url as string | undefined) ||
-          (pub.avatar_url as string | undefined) ||
+        const rawAvatar =
+          (typeof priv.avatar_url === "string" && priv.avatar_url.trim()) ||
+          (typeof pub.avatar_url === "string" && pub.avatar_url.trim()) ||
+          photoUrlById.get(uid) ||
           null;
 
         map.set(uid, {
           name: resolvedName,
           username,
-          avatar,
+          avatar: rawAvatar,
           isPrivate,
         });
         cachedNames[uid] = resolvedName;
@@ -817,7 +840,7 @@ export default function ReelsPage() {
       }
     }
 
-    computeAutocomplete();
+    void computeAutocomplete();
 
     return () => {
       cancelled = true;
@@ -975,7 +998,6 @@ export default function ReelsPage() {
           : Promise.resolve({ data: [] }),
       ]);
 
-      // Deduplicated follow lookup across member_follows and user_follows
       const followingSet = new Set<string>([
         ...(memberFollowsResult.data ?? []).map((f) =>
           String(f.followed_id || "").trim()
@@ -1054,6 +1076,7 @@ export default function ReelsPage() {
         });
       }
 
+      setBrokenAvatarReelIds(new Set());
       setReels(prepared);
 
       if (focusReelId && prepared.some((r) => r.id === focusReelId)) {
@@ -1099,7 +1122,7 @@ export default function ReelsPage() {
       ...reels.map((r) => r.caption),
       ...comments.map((c) => c.content),
     ];
-    syncAllowedMentions(userId, allTexts, knownProfiles);
+    void syncAllowedMentions(userId, allTexts, knownProfiles);
   }, [userId, reels, comments, knownProfiles, syncAllowedMentions]);
 
   useEffect(() => {
@@ -1139,6 +1162,47 @@ export default function ReelsPage() {
       );
     };
 
+    const refreshCreatorAvatars = async (targetIds?: string[]) => {
+      const idsToRefresh =
+        targetIds && targetIds.length > 0
+          ? targetIds
+          : [...new Set(reels.map((r) => r.user_id))];
+      if (idsToRefresh.length === 0) return;
+
+      const updatedMap = await fetchCreatorProfilesMap(idsToRefresh);
+      setBrokenAvatarReelIds(new Set());
+      setReels((prev) =>
+        prev.map((item) => {
+          const info = updatedMap.get(item.user_id);
+          if (!info) return item;
+          return {
+            ...item,
+            display_name: info.name || item.display_name,
+            username: info.username || item.username,
+            avatar_url: info.avatar ?? item.avatar_url,
+            is_private_account: info.isPrivate,
+          };
+        })
+      );
+    };
+
+    const handleLocalSync = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          actorId?: string;
+          targetUserId?: string;
+          avatarUrl?: string | null;
+        }>
+      ).detail;
+      void refreshFollowingState();
+      const changedIds = [detail?.actorId, detail?.targetUserId].filter(
+        (id): id is string => Boolean(id)
+      );
+      void refreshCreatorAvatars(changedIds);
+    };
+
+    window.addEventListener(POJAX_SYNC_EVENT, handleLocalSync);
+
     const channel = supabase
       .channel(`pojax-reels-realtime-${userId}`)
       .on(
@@ -1163,6 +1227,26 @@ export default function ReelsPage() {
         },
         () => {
           void refreshFollowingState();
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "profile_photos" },
+        (payload) => {
+          const row = (payload.new || payload.old) as { user_id?: string };
+          if (row?.user_id) {
+            void refreshCreatorAvatars([row.user_id]);
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "profiles" },
+        (payload) => {
+          const row = (payload.new || payload.old) as { id?: string };
+          if (row?.id) {
+            void refreshCreatorAvatars([row.id]);
+          }
         }
       )
       .on(
@@ -1335,6 +1419,7 @@ export default function ReelsPage() {
       .subscribe();
 
     return () => {
+      window.removeEventListener(POJAX_SYNC_EVENT, handleLocalSync);
       supabase.removeChannel(channel);
     };
   }, [
@@ -1343,6 +1428,7 @@ export default function ReelsPage() {
     myName,
     activeReel,
     commentsOpen,
+    reels,
     resolveMediaUrl,
     fetchCreatorProfilesMap,
   ]);
@@ -1429,7 +1515,7 @@ export default function ReelsPage() {
       if (active) setLoading(false);
     }
 
-    initialize();
+    void initialize();
 
     const {
       data: { subscription },
@@ -1669,7 +1755,7 @@ export default function ReelsPage() {
         setHeartBurstReelId((curr) => (curr === reel.id ? null : curr));
       }, 700);
       if (!reel.my_reaction) {
-        chooseReaction(reel.id, "love");
+        void chooseReaction(reel.id, "love");
       }
       return;
     }
@@ -2336,10 +2422,13 @@ export default function ReelsPage() {
               ? speedByReel[reel.id] ?? 1
               : 1;
             const compactAge = formatCompactAge(reel.created_at);
+            const reelKey = `${reel.source}-${reel.id}`;
+            const showAvatarImage =
+              Boolean(reel.avatar_url) && !brokenAvatarReelIds.has(reelKey);
 
             return (
               <section
-                key={`${reel.source}-${reel.id}`}
+                key={reelKey}
                 data-reel-id={reel.id}
                 className="relative h-screen min-h-[100svh] w-full snap-start snap-always overflow-hidden bg-black"
               >
@@ -2363,7 +2452,7 @@ export default function ReelsPage() {
                       playing &&
                       !document.hidden
                     ) {
-                      videoRefs.current[reel.id]?.play().catch(() => {});
+                      void videoRefs.current[reel.id]?.play().catch(() => {});
                     }
                   }}
                   onPlay={() => {
@@ -2396,16 +2485,23 @@ export default function ReelsPage() {
                 <div className="pointer-events-auto absolute bottom-8 left-4 right-20 z-30">
                   <div className="flex items-center gap-2.5">
                     <Link
-                      href={`/profile/${reel.user_id}`}
+                      href={`/profile/${encodeURIComponent(reel.user_id)}`}
                       onPointerDown={stopAllVideosOnExit}
                       onClick={stopAllVideosOnExit}
                       aria-label={`Open ${reel.display_name}'s profile`}
                       className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-cyan-400 bg-white/10 transition hover:scale-105"
                     >
-                      {reel.avatar_url ? (
+                      {showAvatarImage ? (
                         <img
-                          src={reel.avatar_url}
+                          src={reel.avatar_url!}
                           alt={reel.display_name}
+                          onError={() =>
+                            setBrokenAvatarReelIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(reelKey);
+                              return next;
+                            })
+                          }
                           className="h-full w-full object-cover"
                         />
                       ) : (
@@ -2418,7 +2514,7 @@ export default function ReelsPage() {
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <Link
-                          href={`/profile/${reel.user_id}`}
+                          href={`/profile/${encodeURIComponent(reel.user_id)}`}
                           onPointerDown={stopAllVideosOnExit}
                           onClick={stopAllVideosOnExit}
                           className="truncate text-sm font-bold text-white transition hover:text-cyan-300 hover:underline"
@@ -2437,7 +2533,7 @@ export default function ReelsPage() {
                       <div className="flex flex-wrap items-center gap-1.5 text-xs text-white/75">
                         {reel.username && (
                           <Link
-                            href={`/profile/${reel.user_id}`}
+                            href={`/profile/${encodeURIComponent(reel.user_id)}`}
                             onPointerDown={stopAllVideosOnExit}
                             onClick={stopAllVideosOnExit}
                             className="truncate font-semibold text-sky-400 hover:underline"
@@ -2453,7 +2549,7 @@ export default function ReelsPage() {
                     {!isOwner && (
                       <button
                         type="button"
-                        onClick={() => toggleFollow(reel)}
+                        onClick={() => void toggleFollow(reel)}
                         className={`ml-1 shrink-0 rounded-full border px-3 py-1 text-xs font-bold backdrop-blur ${
                           reel.following
                             ? "border-cyan-400 bg-cyan-500/25 text-cyan-200"
@@ -2526,7 +2622,9 @@ export default function ReelsPage() {
                             key={reaction.id}
                             type="button"
                             title={reaction.label}
-                            onClick={() => chooseReaction(reel.id, reaction.id)}
+                            onClick={() =>
+                              void chooseReaction(reel.id, reaction.id)
+                            }
                             className="text-2xl transition-transform hover:scale-125"
                           >
                             {reaction.emoji}
@@ -2547,7 +2645,7 @@ export default function ReelsPage() {
                           prev === reel.id ? "" : reel.id
                         );
                       }}
-                      onClick={() => toggleReaction(reel.id)}
+                      onClick={() => void toggleReaction(reel.id)}
                       className="flex flex-col items-center"
                     >
                       <span
@@ -2569,7 +2667,7 @@ export default function ReelsPage() {
                     type="button"
                     onClick={() => {
                       setActiveReel(reel.id);
-                      openComments(reel.id);
+                      void openComments(reel.id);
                     }}
                     className="flex flex-col items-center"
                   >
@@ -2581,7 +2679,7 @@ export default function ReelsPage() {
 
                   <button
                     type="button"
-                    onClick={() => shareReel(reel.id)}
+                    onClick={() => void shareReel(reel.id)}
                     className="flex flex-col items-center"
                   >
                     <span className="text-3xl">↗</span>
@@ -2590,7 +2688,7 @@ export default function ReelsPage() {
 
                   <button
                     type="button"
-                    onClick={() => toggleSave(reel)}
+                    onClick={() => void toggleSave(reel)}
                     className="flex flex-col items-center"
                   >
                     <span className="text-3xl">
@@ -2651,7 +2749,7 @@ export default function ReelsPage() {
                   <button
                     type="button"
                     disabled={deletingReelId === menuReel.id}
-                    onClick={() => handleDeleteReel(menuReel)}
+                    onClick={() => void handleDeleteReel(menuReel)}
                     className="flex w-full items-center justify-between rounded-xl px-3 py-3 text-left font-bold text-rose-400 hover:bg-rose-950/40"
                   >
                     <span>
@@ -2668,7 +2766,7 @@ export default function ReelsPage() {
                 onClick={() => {
                   const target = menuReel;
                   setMenuReel(null);
-                  shareReel(target.id);
+                  void shareReel(target.id);
                 }}
                 className="flex w-full items-center rounded-xl px-3 py-3 text-left font-semibold hover:bg-slate-800"
               >
@@ -2676,7 +2774,7 @@ export default function ReelsPage() {
               </button>
 
               <Link
-                href={`/profile/${menuReel.user_id}`}
+                href={`/profile/${encodeURIComponent(menuReel.user_id)}`}
                 onPointerDown={stopAllVideosOnExit}
                 onClick={() => {
                   setMenuReel(null);
@@ -2711,7 +2809,7 @@ export default function ReelsPage() {
           reel={audienceReel}
           onClose={() => setAudienceReel(null)}
           onSave={(vis, allowFast) =>
-            handleUpdateAudienceAndSpeed(audienceReel, vis, allowFast)
+            void handleUpdateAudienceAndSpeed(audienceReel, vis, allowFast)
           }
         />
       )}
@@ -2816,7 +2914,7 @@ export default function ReelsPage() {
                     >
                       <div className="flex items-center gap-1.5">
                         <Link
-                          href={`/profile/${comment.user_id}`}
+                          href={`/profile/${encodeURIComponent(comment.user_id)}`}
                           onPointerDown={stopAllVideosOnExit}
                           onClick={stopAllVideosOnExit}
                           className="text-sm font-bold text-gray-900 hover:underline"
@@ -2970,7 +3068,7 @@ export default function ReelsPage() {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     const reel = reels.find((item) => item.id === activeReel);
-                    if (reel) submitComment(reel.id);
+                    if (reel) void submitComment(reel.id);
                   }
                 }}
                 placeholder="Write a comment or @mention..."
@@ -2981,7 +3079,7 @@ export default function ReelsPage() {
                 type="button"
                 onClick={() => {
                   const reel = reels.find((item) => item.id === activeReel);
-                  if (reel) submitComment(reel.id);
+                  if (reel) void submitComment(reel.id);
                 }}
                 className="rounded-full bg-blue-600 px-4 font-semibold text-white"
               >
@@ -3099,7 +3197,7 @@ export default function ReelsPage() {
 
             <button
               type="button"
-              onClick={uploadReel}
+              onClick={() => void uploadReel()}
               disabled={!uploadFile || uploading}
               className="mt-4 w-full rounded-full bg-blue-600 py-3 font-bold text-white disabled:opacity-50"
             >

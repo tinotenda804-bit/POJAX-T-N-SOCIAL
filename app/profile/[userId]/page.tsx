@@ -6,7 +6,8 @@ import PojaXProfileView from "@/components/PojaXProfileView";
 
 function UserProfileInner() {
   const params = useParams<{ userId: string }>();
-  const target = typeof params?.userId === "string" ? params.userId : "";
+  const rawTarget = typeof params?.userId === "string" ? params.userId : "";
+  const target = rawTarget ? decodeURIComponent(rawTarget) : "";
 
   return <PojaXProfileView requestedUserIdOrHandle={target} />;
 }

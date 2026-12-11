@@ -141,7 +141,6 @@ function parsePostStyleAndText(raw: unknown): {
   return { text: cleanText, cardTheme };
 }
 
-// Keep background color and text color clearly distinct
 function getShortPostSurfaceClass(theme: PostCardTheme): string {
   switch (theme) {
     case "pojax-cyan":
@@ -273,6 +272,9 @@ export default function FeedTimeline({
     Record<string, number>
   >({});
   const [seenPostIds, setSeenPostIds] = useState<Set<string>>(new Set());
+  const [brokenAvatarPostIds, setBrokenAvatarPostIds] = useState<Set<string>>(
+    new Set()
+  );
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -309,6 +311,18 @@ export default function FeedTimeline({
       setToast((prev) => (prev === msg ? null : prev));
     }, 3500);
   }, []);
+
+  useEffect(() => {
+    if (!pickerPostId) return;
+    function handleOutsideClick(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("[data-reaction-ui='true']")) {
+        setPickerPostId(null);
+      }
+    }
+    document.addEventListener("click", handleOutsideClick);
+    return () => document.removeEventListener("click", handleOutsideClick);
+  }, [pickerPostId]);
 
   const recordSeenPost = useCallback(
     async (postId: string) => {
@@ -376,11 +390,15 @@ export default function FeedTimeline({
     try {
       const [
         postsRes,
-        followsRes,
+        memberFollowsOutRes,
+        memberFollowsInRes,
+        userFollowsOutRes,
+        userFollowsInRes,
         likesRes,
         viewsRes,
         publicProfilesRes,
         privateProfilesRes,
+        photosRes,
       ] = await Promise.all([
         supabase
           .from("posts")
@@ -388,9 +406,21 @@ export default function FeedTimeline({
           .order("created_at", { ascending: false })
           .limit(120),
         supabase
-          .from("follows")
-          .select("follower_id, following_id")
-          .or(`follower_id.eq.${currentUserId},following_id.eq.${currentUserId}`),
+          .from("member_follows")
+          .select("followed_id,status")
+          .eq("follower_id", currentUserId),
+        supabase
+          .from("member_follows")
+          .select("follower_id,status")
+          .eq("followed_id", currentUserId),
+        supabase
+          .from("user_follows")
+          .select("following_id")
+          .eq("follower_id", currentUserId),
+        supabase
+          .from("user_follows")
+          .select("follower_id")
+          .eq("following_id", currentUserId),
         supabase.from("post_likes").select("*").limit(500),
         supabase
           .from("post_views")
@@ -399,22 +429,50 @@ export default function FeedTimeline({
           .limit(300),
         supabase.from("member_public_profiles").select("*").limit(200),
         supabase.from("profiles").select("*").limit(200),
+        supabase
+          .from("profile_photos")
+          .select("user_id,image_url,avatar_crop_url,is_current_avatar,created_at")
+          .order("created_at", { ascending: false })
+          .limit(300),
       ]);
 
       const outboundFollowing = new Set<string>();
       const inboundFollowers = new Set<string>();
 
-      if (Array.isArray(followsRes.data)) {
-        for (const row of followsRes.data as Record<string, unknown>[]) {
-          const followerId = String(row.follower_id || "");
-          const followingId = String(row.following_id || "");
-          if (followerId === currentUserId && followingId) {
-            outboundFollowing.add(followingId);
-          }
-          if (followingId === currentUserId && followerId) {
-            inboundFollowers.add(followerId);
-          }
+      for (const row of (memberFollowsOutRes.data ?? []) as Record<
+        string,
+        unknown
+      >[]) {
+        const status = String(row.status || "accepted");
+        const targetId = String(row.followed_id || "").trim();
+        if (targetId && status !== "declined" && status !== "blocked") {
+          outboundFollowing.add(targetId);
         }
+      }
+      for (const row of (userFollowsOutRes.data ?? []) as Record<
+        string,
+        unknown
+      >[]) {
+        const targetId = String(row.following_id || "").trim();
+        if (targetId) outboundFollowing.add(targetId);
+      }
+
+      for (const row of (memberFollowsInRes.data ?? []) as Record<
+        string,
+        unknown
+      >[]) {
+        const status = String(row.status || "accepted");
+        const followerId = String(row.follower_id || "").trim();
+        if (followerId && status !== "declined" && status !== "blocked") {
+          inboundFollowers.add(followerId);
+        }
+      }
+      for (const row of (userFollowsInRes.data ?? []) as Record<
+        string,
+        unknown
+      >[]) {
+        const followerId = String(row.follower_id || "").trim();
+        if (followerId) inboundFollowers.add(followerId);
       }
 
       const mutualFriends = new Set<string>();
@@ -452,6 +510,17 @@ export default function FeedTimeline({
         }
       }
 
+      const photoAvatarByUser: Record<string, string> = {};
+      for (const row of (photosRes.data ?? []) as Record<string, unknown>[]) {
+        const uid = String(row.user_id || "").trim();
+        if (!uid) continue;
+        const url = String(row.avatar_crop_url || row.image_url || "").trim();
+        if (!url) continue;
+        if (Boolean(row.is_current_avatar) || !photoAvatarByUser[uid]) {
+          photoAvatarByUser[uid] = url;
+        }
+      }
+
       let nameCache: Record<string, string> = {};
       if (typeof window !== "undefined") {
         try {
@@ -483,6 +552,7 @@ export default function FeedTimeline({
         new Set([
           ...Object.keys(pubById),
           ...Object.keys(privById),
+          ...Object.keys(photoAvatarByUser),
           ...(Array.isArray(postsRes.data)
             ? (postsRes.data as RawPostRow[]).map((p) =>
                 String(p.user_id || p.author_id || "")
@@ -530,6 +600,7 @@ export default function FeedTimeline({
           pub.photo_url ||
           priv.avatar_url ||
           priv.photo_url ||
+          photoAvatarByUser[uid] ||
           null;
 
         profileMap[uid] = {
@@ -634,7 +705,8 @@ export default function FeedTimeline({
             id,
             authorId,
             authorName,
-            authorAvatarUrl: profile?.avatarUrl ?? rawRowAvatar,
+            authorAvatarUrl:
+              profile?.avatarUrl ?? rawRowAvatar ?? photoAvatarByUser[authorId] ?? null,
             authorIsPrivate: profile?.isPrivate ?? false,
             hasPojaRedBadge: profile?.hasRedBadge ?? false,
             content: parsed.text,
@@ -653,6 +725,7 @@ export default function FeedTimeline({
         }
       }
 
+      setBrokenAvatarPostIds(new Set());
       setFollowingIds(outboundFollowing);
       setFriendIds(mutualFriends);
       setEngagedAuthorCounts(authorEngagement);
@@ -1154,6 +1227,8 @@ export default function FeedTimeline({
         const isOwner = post.authorId === currentUserId;
         const avatarInitial =
           post.authorName.trim().charAt(0).toUpperCase() || "P";
+        const showAuthorAvatar =
+          Boolean(post.authorAvatarUrl) && !brokenAvatarPostIds.has(post.id);
 
         return (
           <article
@@ -1169,10 +1244,17 @@ export default function FeedTimeline({
                   href={profileHref}
                   className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-cyan-500/30 bg-[#050914] text-xs font-normal text-cyan-200"
                 >
-                  {post.authorAvatarUrl ? (
+                  {showAuthorAvatar ? (
                     <img
-                      src={post.authorAvatarUrl}
+                      src={post.authorAvatarUrl!}
                       alt={post.authorName}
+                      onError={() =>
+                        setBrokenAvatarPostIds((prev) => {
+                          const next = new Set(prev);
+                          next.add(post.id);
+                          return next;
+                        })
+                      }
                       className="h-full w-full object-cover"
                     />
                   ) : (
@@ -1337,6 +1419,7 @@ export default function FeedTimeline({
 
             {pickerPostId === post.id && (
               <div
+                data-reaction-ui="true"
                 role="menu"
                 aria-label="Choose a reaction"
                 className="inline-flex flex-wrap items-center gap-1 rounded-full border border-slate-700 bg-[#050914] px-2.5 py-1.5 shadow-xl"
@@ -1362,7 +1445,10 @@ export default function FeedTimeline({
               </div>
             )}
 
-            <div className="flex items-center justify-between border-t border-slate-800/90 pt-2.5 text-xs font-normal text-slate-300">
+            <div
+              data-reaction-ui="true"
+              className="flex items-center justify-between border-t border-slate-800/90 pt-2.5 text-xs font-normal text-slate-300"
+            >
               <button
                 type="button"
                 onPointerDown={() => handleLikePointerDown(post.id)}
@@ -1434,9 +1520,12 @@ export default function FeedTimeline({
                       className="rounded-xl bg-[#050914] px-3 py-2 text-xs font-normal"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-normal text-cyan-300">
+                        <Link
+                          href={`/profile/${encodeURIComponent(c.authorId)}`}
+                          className="font-normal text-cyan-300 hover:underline"
+                        >
                           {c.authorName}
-                        </span>
+                        </Link>
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
